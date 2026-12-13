@@ -61,6 +61,21 @@ export interface PublicFolderShareViewProps {
 
 type MediaFilter = 'all' | 'images' | 'videos' | 'docs';
 
+function sanitizeSafeRelativePath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (
+    trimmed.startsWith('/') &&
+    !trimmed.startsWith('//') &&
+    !trimmed.includes('\\') &&
+    !/^\/(?:%5c|%2f)/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
 function formatBytes(bytes: number | null | undefined): string {
   const n = Number(bytes || 0);
   if (!n || n <= 0) return '0 B';
@@ -154,7 +169,17 @@ export default function PublicFolderShareView({
         return;
       }
       setPinRequired(false);
-      setData(payload);
+      setData({
+        ...payload,
+        zipUrl: sanitizeSafeRelativePath(payload?.zipUrl),
+        files: Array.isArray(payload?.files)
+          ? payload.files.map((f: PublicFolderFile) => ({
+              ...f,
+              downloadUrl: sanitizeSafeRelativePath(f?.downloadUrl),
+              previewUrl: sanitizeSafeRelativePath(f?.previewUrl),
+            }))
+          : [],
+      });
     } catch {
       setError({ status: 0, message: 'Could not reach the server. Please try again.' });
     } finally {

@@ -46,6 +46,7 @@ import {
   recordAuditEvent,
   systemMetrics,
   providerLimit,
+  isFolderWithinConfinement,
   nanoid,
 } from './core.ts';
 
@@ -567,9 +568,15 @@ async function tgFastCopyMessage(
 // ─── Cloud clients ────────────────────────────────────────────────────────────
 let testDriveClientFactory: ((tokens: any) => Promise<any>) | null = null;
 let testOneDriveClientFactory: ((tokens: any, accountId?: string) => Promise<any>) | null = null;
+let testBotInstance: any = null;
+
+export function getTestBot(): any {
+  return testBotInstance;
+}
 
 export function setTestDependencies(deps: {
   db?: any;
+  bot?: any;
   tgClient?: any;
   getTgClient?: (() => Promise<any>) | null;
   tgWorkerPool?: Array<{ id: string; role?: 'main' | 'worker'; client: any }> | null;
@@ -580,6 +587,7 @@ export function setTestDependencies(deps: {
   getOneDriveClient?: ((tokens: any, accountId?: string) => Promise<any>) | null;
 } | null) {
   if (!deps) {
+    testBotInstance = null;
     testTgClientFactory = null;
     testTgWorkerPool = null;
     testResolvePeer = null;
@@ -590,6 +598,7 @@ export function setTestDependencies(deps: {
     return;
   }
   if ('db' in deps) setDb(deps.db);
+  if ('bot' in deps) testBotInstance = deps.bot ?? null;
   if ('tgClient' in deps) tgClient = deps.tgClient;
   if ('getTgClient' in deps) testTgClientFactory = deps.getTgClient ?? null;
   if ('tgWorkerPool' in deps) {
@@ -730,6 +739,106 @@ async function resolveFileMetadataForAccount(
   return { meta, accessDenied: false };
 }
 
+/**
+ * Provider-aware PAT confinement check (accountId + rootFolderId).
+ * - TG Drive: checks slash-separated folder path via isFolderWithinConfinement.
+ * - Google Drive / OneDrive: walks the parent chain (depth <= 25, cached 30s) to confirm rootFolderId is an ancestor.
+ */
+async function isItemWithinConfinement(
+  req: any,
+  database: any,
+  account: any,
+  opts: { fileId?: string; folderId?: string; meta?: any } = {}
+): Promise<boolean> {
+  const confinement = req?.tokenConfinement;
+  if (!confinement) return true;
+  if (confinement.accountId && account?._id && String(confinement.accountId) !== String(account._id)) {
+    return false;
+  }
+  const rootFolder = confinement.rootFolderId
+    ? String(confinement.rootFolderId).trim().replace(/^\/+|\/+$/g, '')
+    : '';
+  if (!rootFolder || rootFolder === 'root') return true;
+
+  const d = database || db || await connectToMongo();
+  if (account?.accountType === 'tgdrive') {
+    if (opts.folderId !== undefined) {
+      const f = String(opts.folderId || '').trim().replace(/^\/+|\/+$/g, '');
+      if (!f || f === 'root') return false;
+      return isFolderWithinConfinement(req, f);
+    }
+    if (opts.meta) {
+      return isFolderWithinConfinement(req, opts.meta.folder || opts.meta.path || '');
+    }
+    if (opts.fileId) {
+      const fid = String(opts.fileId).trim();
+      if (ObjectId.isValid(fid)) {
+        const fileDoc = await d.collection('tg_files').findOne({ _id: new ObjectId(fid), accountId: account._id });
+        if (fileDoc) return isFolderWithinConfinement(req, fileDoc.folder || '');
+        const folderDoc = await d.collection('tg_folders').findOne({ _id: new ObjectId(fid), accountId: account._id });
+        if (folderDoc) return isFolderWithinConfinement(req, folderDoc.path || '');
+        return false;
+      }
+      return isFolderWithinConfinement(req, fid);
+    }
+    return false;
+  }
+
+  const targetId = String(opts.folderId ?? opts.fileId ?? opts.meta?.providerFileId ?? '').trim();
+  if (!targetId || targetId === 'root') return false;
+  if (targetId === rootFolder) return true;
+
+  const cacheKey = `confine:${account?.accountType}:${String(account?._id)}:${targetId}:${rootFolder}`;
+  const cached = driveCache.get(cacheKey);
+  if (typeof cached === 'boolean') return cached;
+
+  let allowed = false;
+  try {
+    if (account?.accountType === 'google') {
+      const drive = await getDriveClient(account);
+      const visited = new Set<string>([targetId]);
+      const queue: Array<{ id: string; depth: number }> = [{ id: targetId, depth: 0 }];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (cur.depth >= 25) continue;
+        const r = await drive.files.get({ fileId: cur.id, fields: 'id,parents' });
+        const parents = Array.isArray(r.data.parents) ? r.data.parents : [];
+        for (const p of parents) {
+          if (p === rootFolder) {
+            allowed = true;
+            break;
+          }
+          if (p && p !== 'root' && !visited.has(p)) {
+            visited.add(p);
+            queue.push({ id: p, depth: cur.depth + 1 });
+          }
+        }
+        if (allowed) break;
+      }
+    } else if (account?.accountType === 'onedrive') {
+      const c = await getOneDriveClient(account);
+      const visited = new Set<string>([targetId]);
+      let curId = targetId;
+      for (let depth = 0; depth < 25; depth++) {
+        const item = await c.api(`/me/drive/items/${encodeURIComponent(curId)}?$select=id,parentReference`).get();
+        const parentId = String(item?.parentReference?.id || '').trim();
+        if (!parentId) break;
+        if (parentId === rootFolder) {
+          allowed = true;
+          break;
+        }
+        if (visited.has(parentId)) break;
+        visited.add(parentId);
+        curId = parentId;
+      }
+    }
+  } catch {
+    allowed = false;
+  }
+  driveCache.set(cacheKey, allowed, 30);
+  return allowed;
+}
+
 // ─── TG Drive helpers ─────────────────────────────────────────────────────────
 // Upload a file from disk path to a Telegram channel via GramJS, save metadata, return record.
 async function tgUploadFile(
@@ -811,6 +920,7 @@ async function tgUploadFile(
       const encSize = encryptionSpec.encryptedSizeBytes ?? stat.size;
       const record: any = {
         accountId: new ObjectId(accountId),
+        channelId: String(channelId || ''),
         ...(userId ? { userId: String(userId) } : {}),
         messageId,
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
@@ -839,6 +949,7 @@ async function tgUploadFile(
 
     const record: any = {
       accountId:   new ObjectId(accountId),
+      channelId:   String(channelId || ''),
       ...(userId ? { userId: String(userId) } : {}),
       messageId,
       ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
@@ -1207,7 +1318,7 @@ export function normaliseTgFile(f: any, accountId?: string) {
 
 function sendJsonWithEtag(req: any, res: any, data: any) {
   const body = JSON.stringify(data);
-  const hash = crypto.createHash('md5').update(body).digest('hex');
+  const hash = crypto.createHash('sha256').update(body).digest('hex').slice(0, 32);
   const etag = `W/"${hash}"`;
   res.setHeader('ETag', etag);
   if (req.headers['if-none-match'] === etag) {
@@ -2168,6 +2279,7 @@ export {
   getOneDriveClient,
   resolveAuthorizedAccount,
   resolveFileMetadataForAccount,
+  isItemWithinConfinement,
   tgUploadFile,
   waitForDrainOrClose,
   pipeUpstreamWithAbort,

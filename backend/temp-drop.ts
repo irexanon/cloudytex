@@ -23,9 +23,11 @@ import {
   getCookieValue,
   hasTempDiskHeadroom,
   invalidateDriveCache,
+  isFolderWithinConfinement,
   optionalAuth,
   recordAuditEvent,
   requireAuth,
+  resolvePublicBaseUrl,
   setHttpOnlyCookie,
   upload,
   verifySignedScopedToken,
@@ -46,6 +48,7 @@ import {
   pipeUpstreamWithAbort,
   resolveAuthorizedAccount,
   resolveFileMetadataForAccount,
+  isItemWithinConfinement,
   tgStreamFile,
   transferProviderType,
   uploadFileToProvider,
@@ -314,12 +317,7 @@ async function hasValidPasscodeAccess(req: any, room: any, isOwner: boolean): Pr
 }
 
 function buildPublicShareOrigin(req: any): string {
-  const envUrl = String(process.env.APP_URL || '').trim().replace(/\/$/, '');
-  if (envUrl && /^https?:\/\//i.test(envUrl)) return envUrl;
-  const proto = String(req?.headers?.['x-forwarded-proto'] || req?.protocol || 'http').split(',')[0].trim();
-  const host = String(req?.headers?.['x-forwarded-host'] || req?.get?.('host') || '').split(',')[0].trim();
-  if (host) return `${proto}://${host}`;
-  return '';
+  return resolvePublicBaseUrl(req);
 }
 
 function serialiseTempRoom(room: any, req: any, isOwner: boolean) {
@@ -452,6 +450,26 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
   const withUploadLimit = rateLimiters?.uploadLimiter ? [rateLimiters.uploadLimiter] : [];
   const withDownloadLimit = rateLimiters?.downloadLimiter ? [rateLimiters.downloadLimiter] : [];
 
+  async function isTempRoomWithinConfinement(req: any, database: any, room: any): Promise<boolean> {
+    if (!req?.tokenConfinement) return true;
+    const confinedAcc = req.tokenConfinement.accountId ? String(req.tokenConfinement.accountId) : '';
+    const confinedRoot = req.tokenConfinement.rootFolderId ? String(req.tokenConfinement.rootFolderId).trim() : '';
+    if (confinedAcc) {
+      if (room?.storageMode !== 'drive' || String(room?.targetAccountId || '') !== confinedAcc) {
+        return false;
+      }
+    }
+    if (confinedRoot && confinedRoot !== 'root') {
+      if (room?.storageMode !== 'drive' || !room?.targetAccountId) return false;
+      const targetAcc = ObjectId.isValid(String(room.targetAccountId))
+        ? await database.collection('accounts').findOne({ _id: new ObjectId(String(room.targetAccountId)) })
+        : null;
+      if (!targetAcc) return false;
+      return isItemWithinConfinement(req, database, targetAcc, { folderId: room.targetFolderId || 'root' });
+    }
+    return true;
+  }
+
   // List authenticated user's active temp rooms
   app.get('/api/temp-rooms', requireAuth, async (req: any, res: any) => {
     try {
@@ -462,7 +480,13 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         ownerUserId: ownerKey,
         expiresAt: { $gt: now },
       };
-      const rooms = await database.collection('temp_rooms').find(query).sort({ createdAt: -1 }).limit(50).toArray();
+      const allRooms = await database.collection('temp_rooms').find(query).sort({ createdAt: -1 }).limit(50).toArray();
+      const rooms: any[] = [];
+      for (const room of allRooms) {
+        if (await isTempRoomWithinConfinement(req, database, room)) {
+          rooms.push(room);
+        }
+      }
       res.json({
         rooms: rooms.map((room: any) => serialiseTempRoom(room, req, true)),
       });
@@ -547,6 +571,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         if (authAcc.invalidId) return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid targetAccountId', req.requestId);
         if (authAcc.accessDenied) return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to target drive account', req.requestId);
         if (!authAcc.account) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Target drive account not found', req.requestId);
+        if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, authAcc.account, { folderId: folderCheck.folderId || 'root' }))) {
+          return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a specific root folder', req.requestId);
+        }
         if (!transferProviderType(authAcc.account.accountType)) {
           return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Selected drive provider does not support uploads', req.requestId);
         }
@@ -696,6 +723,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (!isRequestRoomOwner(req, room)) {
         return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room owner or admin can modify this temp space', req.requestId);
       }
+      if (!(await isTempRoomWithinConfinement(req, database, room))) {
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a different storage scope', req.requestId);
+      }
 
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const updates: any = { updatedAt: new Date() };
@@ -760,6 +790,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (!isRequestRoomOwner(req, room)) {
         return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room owner or admin can delete this temp space', req.requestId);
       }
+      if (!(await isTempRoomWithinConfinement(req, database, room))) {
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a different storage scope', req.requestId);
+      }
 
       if (room.storageMode === 'drive' && room.deleteOnExpire) {
         const driveFiles = await database.collection('temp_files').find({ roomCode, storageMode: 'drive' }).toArray();
@@ -778,22 +811,14 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
     }
   });
 
-  // Upload a file directly to a Temp Room (no auth required)
-  app.post('/api/temp-rooms/:roomCode/upload', optionalAuth, ...withUploadLimit, upload.single('file'), async (req: any, res: any) => {
-    let movedToRoom = false;
-    let quotaReserved = false;
-    let reservedRoomId: any = null;
-    let reservedBytes = 0;
-    let database: any = null;
+  // Pre-multer guard prevents unauthenticated/unauthorized/over-quota disk writes before multer buffers the payload
+  const preValidateTempRoomUpload = async (req: any, res: any, next: any) => {
     try {
-      if (!req.file) {
-        return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'No file uploaded', req.requestId);
-      }
       const roomCode = validateRoomCode(req.params.roomCode);
       if (!roomCode) {
         return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid temp room code', req.requestId);
       }
-      database = await getDb(req);
+      const database = await getDb(req);
       const room = await database.collection('temp_rooms').findOne({ roomCode });
       if (!room || isRoomExpired(room)) {
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
@@ -810,6 +835,71 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       }
       if (room.accessMode === 'download_only' && !isOwner) {
         return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Uploads are disabled for this temp room', req.requestId);
+      }
+
+      const maxFileBytes = Number(room.maxFileBytes || DEFAULT_TEMP_FILE_MAX_BYTES);
+      const maxRoomBytes = Number(room.maxBytes || DEFAULT_TEMP_ROOM_MAX_BYTES);
+      if (Number(room.fileCount || 0) >= MAX_FILES_PER_TEMP_ROOM) {
+        return apiError(res, 413, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, `Temp room reached the ${MAX_FILES_PER_TEMP_ROOM}-file limit`, req.requestId);
+      }
+      const declaredLen = Number(req.headers['content-length'] || 0);
+      const MULTIPART_OVERHEAD_BYTES = 128 * 1024;
+      if (Number.isFinite(declaredLen) && declaredLen > 0) {
+        if (declaredLen > maxFileBytes + MULTIPART_OVERHEAD_BYTES) {
+          return apiError(res, 413, STANDARD_ERROR_CODES.BAD_REQUEST, `File exceeds the ${Math.round(maxFileBytes / (1024 * 1024))} MB temp file limit`, req.requestId);
+        }
+        const remainingBytes = Math.max(0, maxRoomBytes - Number(room.usedBytes || 0));
+        if (declaredLen > remainingBytes + MULTIPART_OVERHEAD_BYTES) {
+          return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Temp room storage capacity is full', req.requestId);
+        }
+      }
+      if (!hasTempDiskHeadroom(Number.isFinite(declaredLen) && declaredLen > 0 ? declaredLen : 0)) {
+        return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Server temporary storage is full', req.requestId, true);
+      }
+
+      req.preValidatedTempUpload = { roomCode, room, isOwner, database };
+      return next();
+    } catch (err: any) {
+      console.error('[TempDrop] Pre-upload validation error:', err);
+      return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to validate temp upload', req.requestId, true);
+    }
+  };
+
+  // Upload a file directly to a Temp Room (no auth required)
+  app.post('/api/temp-rooms/:roomCode/upload', optionalAuth, ...withUploadLimit, preValidateTempRoomUpload, upload.single('file'), async (req: any, res: any) => {
+    let movedToRoom = false;
+    let quotaReserved = false;
+    let reservedRoomId: any = null;
+    let reservedBytes = 0;
+    let database: any = null;
+    try {
+      if (!req.file) {
+        return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'No file uploaded', req.requestId);
+      }
+      const pre = req.preValidatedTempUpload;
+      const roomCode = pre?.roomCode || validateRoomCode(req.params.roomCode);
+      if (!roomCode) {
+        return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid temp room code', req.requestId);
+      }
+      database = pre?.database || await getDb(req);
+      const room = pre?.room || await database.collection('temp_rooms').findOne({ roomCode });
+      if (!room || isRoomExpired(room)) {
+        return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
+      }
+
+      const isOwner = pre ? Boolean(pre.isOwner) : isRequestRoomOwner(req, room);
+      if (!pre) {
+        const passCheck = await hasValidPasscodeAccess(req, room, isOwner);
+        if (!passCheck.ok) {
+          if (passCheck.rateLimited) {
+            res.setHeader('Retry-After', String(passCheck.retryAfterSec || 60));
+            return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed passcode attempts. Try again later.', req.requestId, true);
+          }
+          return apiError(res, 403, 'TEMP_PASSCODE_REQUIRED', 'Valid passcode required to upload to this room', req.requestId);
+        }
+        if (room.accessMode === 'download_only' && !isOwner) {
+          return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Uploads are disabled for this temp room', req.requestId);
+        }
       }
 
       const fileSize = Number(req.file.size || 0);
@@ -1301,6 +1391,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (!isRequestRoomOwner(req, room)) {
         return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room owner or admin can delete temp files', req.requestId);
       }
+      if (!(await isTempRoomWithinConfinement(req, database, room))) {
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a different storage scope', req.requestId);
+      }
 
       const fileDoc = await database.collection('temp_files').findOne({ _id: new ObjectId(fileId), roomCode });
       if (!fileDoc) {
@@ -1376,6 +1469,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (authAcc.invalidId) return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid targetAccountId', req.requestId);
       if (authAcc.accessDenied) return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to target account', req.requestId);
       if (!authAcc.account) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Target account not found', req.requestId);
+      if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, authAcc.account, { folderId: folderCheck.folderId || 'root' }))) {
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a specific root folder', req.requestId);
+      }
 
       let uploadSourcePath = '';
       let stagedTempPath: string | null = null;

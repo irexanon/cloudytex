@@ -31,6 +31,31 @@ import {
   type SettingsTab,
 } from "./router";
 
+function sanitizeSafeWebUrl(rawUrl: unknown, allowRelativePath = false): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (allowRelativePath) {
+    if (
+      trimmed.startsWith('/') &&
+      !trimmed.startsWith('//') &&
+      !trimmed.includes('\\') &&
+      !/^\/(?:%5c|%2f)/i.test(trimmed)
+    ) {
+      return trimmed;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const initialRouteRef = useRef<AppRouteState>(parseAppLocation());
   const initialRoute = initialRouteRef.current;
@@ -5971,13 +5996,17 @@ export default function App() {
                     )}
                   </div>
                   {/* Open in Google Drive / OneDrive link */}
-                  {selectedFile.webViewLink && !selectedFile.isTgDrive && (
-                    <div className="pt-1">
-                      <a href={selectedFile.webViewLink} target="_blank" rel="noopener noreferrer" className="flex items-center justify-center gap-2 w-full py-3 bg-[var(--sel)] text-[var(--primary)] dark:text-[var(--primary-accent)] text-sm font-semibold rounded-xl hover:opacity-90 transition-opacity">
-                        <ExternalLink size={16} /><span>Open in {selectedAccount?.accountType === 'onedrive' ? 'OneDrive' : 'Google Drive'}</span>
-                      </a>
-                    </div>
-                  )}
+                  {(() => {
+                    const safeExternalUrl = !selectedFile.isTgDrive ? sanitizeSafeWebUrl(selectedFile.webViewLink) : null;
+                    if (!safeExternalUrl) return null;
+                    return (
+                      <div className="pt-1">
+                        <a href={safeExternalUrl} target="_blank" rel="noopener noreferrer" className="flex items-center justify-center gap-2 w-full py-3 bg-[var(--sel)] text-[var(--primary)] dark:text-[var(--primary-accent)] text-sm font-semibold rounded-xl hover:opacity-90 transition-opacity">
+                          <ExternalLink size={16} /><span>Open in {selectedAccount?.accountType === 'onedrive' ? 'OneDrive' : 'Google Drive'}</span>
+                        </a>
+                      </div>
+                    );
+                  })()}
                 </div>
               </motion.div>
             </>
@@ -6751,18 +6780,22 @@ export default function App() {
                       <Share2 size={16} />
                     </button>
                   )}
-                  {previewFile.webViewLink && !previewFile.isTgDrive && (
-                    <a
-                      href={previewFile.webViewLink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 text-white flex items-center justify-center transition-colors"
-                      title="Open in Drive"
-                      aria-label="Open in Drive"
-                    >
-                      <ExternalLink size={16} />
-                    </a>
-                  )}
+                  {(() => {
+                    const safePreviewExtUrl = !previewFile.isTgDrive ? sanitizeSafeWebUrl(previewFile.webViewLink) : null;
+                    if (!safePreviewExtUrl) return null;
+                    return (
+                      <a
+                        href={safePreviewExtUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 text-white flex items-center justify-center transition-colors"
+                        title="Open in Drive"
+                        aria-label="Open in Drive"
+                      >
+                        <ExternalLink size={16} />
+                      </a>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => setPreviewInfoOpen(prev => !prev)}
@@ -6837,7 +6870,7 @@ export default function App() {
                       </div>
                     ) : previewFile.type === 'image' ? (
                       <img
-                        src={previewFile.url || `/api/download/${selectedAccountId}/${previewFile.id}?preview=1`}
+                        src={sanitizeSafeWebUrl(previewFile.url, true) || `/api/download/${selectedAccountId}/${previewFile.id}?preview=1`}
                         alt={previewFile.name}
                         onError={() => {
                           fetchAccounts(true);
@@ -6864,7 +6897,7 @@ export default function App() {
                           );
                         }}
                         className="max-w-full max-h-[82vh] rounded-xl shadow-2xl bg-black"
-                        src={previewFile.url || `/api/download/${selectedAccountId}/${previewFile.id}?preview=1`}
+                        src={sanitizeSafeWebUrl(previewFile.url, true) || `/api/download/${selectedAccountId}/${previewFile.id}?preview=1`}
                       />
                     ) : previewFile.type === 'audio' ? (
                       <div className="w-full max-w-md rounded-2xl bg-slate-900/90 border border-white/10 p-6 space-y-5 text-center shadow-2xl">
@@ -6885,12 +6918,12 @@ export default function App() {
                             );
                           }}
                           className="w-full"
-                          src={previewFile.url || `/api/download/${selectedAccountId}/${previewFile.id}?preview=1`}
+                          src={sanitizeSafeWebUrl(previewFile.url, true) || `/api/download/${selectedAccountId}/${previewFile.id}?preview=1`}
                         />
                       </div>
-                    ) : previewFile.type === 'pdf' && (previewFile.url || (previewFile.webViewLink && !previewFile.isTgDrive)) ? (
+                    ) : previewFile.type === 'pdf' && (sanitizeSafeWebUrl(previewFile.url, true) || (!previewFile.isTgDrive && sanitizeSafeWebUrl(previewFile.webViewLink))) ? (
                       <iframe
-                        src={previewFile.url || previewFile.webViewLink}
+                        src={sanitizeSafeWebUrl(previewFile.url, true) || sanitizeSafeWebUrl(previewFile.webViewLink) || undefined}
                         sandbox="allow-downloads"
                         referrerPolicy="no-referrer"
                         className="w-[90vw] max-w-5xl h-[82vh] rounded-xl bg-white shadow-2xl border border-white/10"
@@ -6927,16 +6960,20 @@ export default function App() {
                           </p>
                         </div>
                         <div className="flex flex-wrap gap-2.5 justify-center pt-1">
-                          {previewFile.webViewLink && !previewFile.isTgDrive && (
-                            <a
-                              href={previewFile.webViewLink}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="h-10 px-4 rounded-xl bg-white/10 hover:bg-white/15 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors"
-                            >
-                              <ExternalLink size={15} /> Open in Drive
-                            </a>
-                          )}
+                          {(() => {
+                            const safeFallbackExtUrl = !previewFile.isTgDrive ? sanitizeSafeWebUrl(previewFile.webViewLink) : null;
+                            if (!safeFallbackExtUrl) return null;
+                            return (
+                              <a
+                                href={safeFallbackExtUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="h-10 px-4 rounded-xl bg-white/10 hover:bg-white/15 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors"
+                              >
+                                <ExternalLink size={15} /> Open in Drive
+                              </a>
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => handleDownload(previewFile.id)}

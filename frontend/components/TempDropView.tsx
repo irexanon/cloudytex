@@ -115,6 +115,21 @@ const PREVIEWABLE_MIME_TYPES = new Set([
   'application/pdf',
 ]);
 
+function sanitizeSafeRelativePath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (
+    trimmed.startsWith('/') &&
+    !trimmed.startsWith('//') &&
+    !trimmed.includes('\\') &&
+    !/^\/(?:%5c|%2f)/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
 function isPreviewableTempFile(file: TempDropFile): boolean {
   const mime = String(file.mimeType || '').toLowerCase().split(';')[0].trim();
   return PREVIEWABLE_MIME_TYPES.has(mime);
@@ -726,13 +741,18 @@ export default function TempDropView({
 
   const handleDownloadTempFile = async (file: TempDropFile) => {
     if (!activeRoom) return;
+    const safeDownloadPath = sanitizeSafeRelativePath(file.downloadPath);
+    if (!safeDownloadPath) {
+      onShowToast('Invalid download path', 'error');
+      return;
+    }
     const needsCustomHeaders =
       Boolean(unlockedPasscodes[activeRoom.roomCode]) ||
       (activeRoom.accessMode === 'upload_only' && activeRoom.isOwner);
 
     if (!needsCustomHeaders) {
       const a = document.createElement('a');
-      a.href = file.downloadPath;
+      a.href = safeDownloadPath;
       a.download = file.name;
       document.body.appendChild(a);
       a.click();
@@ -742,7 +762,7 @@ export default function TempDropView({
     }
 
     try {
-      const res = await fetch(file.downloadPath, { headers: buildTempHeaders(activeRoom.roomCode) });
+      const res = await fetch(safeDownloadPath, { headers: buildTempHeaders(activeRoom.roomCode) });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err?.error || 'Download failed');
@@ -1438,8 +1458,9 @@ export default function TempDropView({
                     ) : (
                       <div className="divide-y divide-[var(--bd)]">
                         {roomFiles.map((file) => {
-                          const directUrl = `${window.location.origin}${file.downloadPath}`;
-                          const canPreview = isPreviewableTempFile(file);
+                          const safePath = sanitizeSafeRelativePath(file.downloadPath) || '';
+                          const directUrl = safePath ? `${window.location.origin}${safePath}` : '';
+                          const canPreview = Boolean(safePath) && isPreviewableTempFile(file);
                           return (
                             <div
                               key={file.id}
@@ -2073,30 +2094,43 @@ export default function TempDropView({
             className="flex-1 flex items-center justify-center p-4 sm:p-8 min-h-0"
             onClick={(e) => e.stopPropagation()}
           >
-            {previewFile.mimeType.startsWith('image/') ? (
-              <img
-                src={`${previewFile.downloadPath}?preview=1`}
-                alt={previewFile.name}
-                className="max-w-full max-h-[82vh] object-contain rounded-xl shadow-2xl"
-              />
-            ) : previewFile.mimeType.startsWith('video/') ? (
-              <video
-                src={`${previewFile.downloadPath}?preview=1`}
-                controls
-                className="max-w-full max-h-[82vh] rounded-xl shadow-2xl bg-black"
-              />
-            ) : previewFile.mimeType.startsWith('audio/') ? (
-              <div className="bg-[var(--sf)] border border-[var(--bd)] rounded-2xl p-6 w-full max-w-md space-y-3 text-center">
-                <p className="text-sm font-semibold text-[var(--tx)] truncate">{previewFile.name}</p>
-                <audio src={`${previewFile.downloadPath}?preview=1`} controls className="w-full" />
-              </div>
-            ) : (
-              <iframe
-                src={`${previewFile.downloadPath}?preview=1`}
-                title={previewFile.name}
-                className="w-full max-w-4xl h-[82vh] rounded-xl bg-white border border-white/15"
-              />
-            )}
+            {(() => {
+              const safePreviewPath = sanitizeSafeRelativePath(previewFile.downloadPath);
+              if (!safePreviewPath) return null;
+              if (previewFile.mimeType.startsWith('image/')) {
+                return (
+                  <img
+                    src={`${safePreviewPath}?preview=1`}
+                    alt={previewFile.name}
+                    className="max-w-full max-h-[82vh] object-contain rounded-xl shadow-2xl"
+                  />
+                );
+              }
+              if (previewFile.mimeType.startsWith('video/')) {
+                return (
+                  <video
+                    src={`${safePreviewPath}?preview=1`}
+                    controls
+                    className="max-w-full max-h-[82vh] rounded-xl shadow-2xl bg-black"
+                  />
+                );
+              }
+              if (previewFile.mimeType.startsWith('audio/')) {
+                return (
+                  <div className="bg-[var(--sf)] border border-[var(--bd)] rounded-2xl p-6 w-full max-w-md space-y-3 text-center">
+                    <p className="text-sm font-semibold text-[var(--tx)] truncate">{previewFile.name}</p>
+                    <audio src={`${safePreviewPath}?preview=1`} controls className="w-full" />
+                  </div>
+                );
+              }
+              return (
+                <iframe
+                  src={`${safePreviewPath}?preview=1`}
+                  title={previewFile.name}
+                  className="w-full max-w-4xl h-[82vh] rounded-xl bg-white border border-white/15"
+                />
+              );
+            })()}
           </div>
         </div>
       )}

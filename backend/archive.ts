@@ -23,9 +23,11 @@ import {
   db,
   hasTempDiskHeadroom,
   invalidateDriveCache,
+  isFolderWithinConfinement,
   nanoid,
   recordAuditEvent,
   requireAuth,
+  resolvePublicBaseUrl,
 } from './core.ts';
 
 import {
@@ -45,6 +47,7 @@ import {
   markTgChannelInaccessible,
   resolveAuthorizedAccount,
   resolveFileMetadataForAccount,
+  isItemWithinConfinement,
   resolvePeer,
   uploadFileToProvider,
   withTgPoolClient,
@@ -148,7 +151,8 @@ export async function collectArchiveSelectionEntries(
   rawFolderIds: string[],
   userId: any,
   isAdmin: boolean,
-  collectAccountManifest: (database: any, account: any, rootFolderId?: string, maxFiles?: number, includeNoteContent?: boolean) => Promise<any>
+  collectAccountManifest: (database: any, account: any, rootFolderId?: string, maxFiles?: number, includeNoteContent?: boolean) => Promise<any>,
+  confinementReq?: any
 ): Promise<{ entries: ArchiveSourceEntry[]; totalBytes: number; skippedEncryptedCount: number }> {
   const usedPaths = new Set<string>();
   const entries: ArchiveSourceEntry[] = [];
@@ -166,6 +170,9 @@ export async function collectArchiveSelectionEntries(
     const { meta, accessDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, isAdmin);
     if (accessDenied) {
       throw Object.assign(new Error('Access denied to selected file'), { status: 403, code: 'ACCOUNT_ACCESS_DENIED' });
+    }
+    if (confinementReq && !(await isItemWithinConfinement(confinementReq, database, account, { fileId, meta }))) {
+      throw Object.assign(new Error('Access token is confined to a different root folder'), { status: 403, code: 'TOKEN_SCOPE_DENIED' });
     }
     if (meta?.isEncrypted) {
       skippedEncryptedCount++;
@@ -217,6 +224,9 @@ export async function collectArchiveSelectionEntries(
       throw Object.assign(new Error(folderCheck.error.message), { status: folderCheck.error.status, code: folderCheck.error.code });
     }
     const cleanFolderId = folderCheck.folderId || 'root';
+    if (confinementReq && !(await isItemWithinConfinement(confinementReq, database, account, { folderId: cleanFolderId }))) {
+      throw Object.assign(new Error('Access token is confined to a different root folder'), { status: 403, code: 'TOKEN_SCOPE_DENIED' });
+    }
     if (seenFolders.has(cleanFolderId)) continue;
     seenFolders.add(cleanFolderId);
 
@@ -925,10 +935,18 @@ export function registerArchiveRoutes(
     if (rawFiles.length === 0 && rawFolders.length === 0) {
       return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Select at least one file or folder to zip', req.requestId);
     }
-
     const { account, accessDenied } = await resolveAuthorizedAccount(database, cleanAccountId, req.userId, !!req.isAdmin);
     if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
     if (!account) return apiError(res, 404, 'ACCOUNT_NOT_FOUND', 'Account not found', req.requestId);
+
+    if (req.tokenConfinement?.rootFolderId) {
+      for (const fId of rawFolders) {
+        const cleanF = fId.startsWith('folder:') ? fId.slice('folder:'.length) : fId;
+        if (!(await isItemWithinConfinement(req, database, account, { folderId: cleanF }))) {
+          return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+        }
+      }
+    }
 
     if (account.accountType === 'tgdrive') {
       const channelAccess = await checkTgChannelAccess(account.channelId, deps.bot);
@@ -945,7 +963,8 @@ export function registerArchiveRoutes(
         rawFolders,
         req.userId,
         !!req.isAdmin,
-        deps.collectAccountManifest
+        deps.collectAccountManifest,
+        req
       );
       if (entries.length === 0) {
         return apiError(
@@ -988,9 +1007,7 @@ export function registerArchiveRoutes(
         totalBytes,
       });
 
-      const envBase = (process.env.APP_URL || '').replace(/\/$/, '');
-      const reqHost = req.get('host');
-      const resolvedBaseUrl = envBase || (reqHost ? `${req.protocol}://${reqHost}` : '');
+      const resolvedBaseUrl = resolvePublicBaseUrl(req);
       const downloadPath = `/api/archive/zip/${encodeURIComponent(ticket)}`;
       return res.status(201).json({
         ticket,
@@ -1003,11 +1020,13 @@ export function registerArchiveRoutes(
         expiresAt: expiresAt.toISOString(),
       });
     } catch (err: any) {
+      const status = Number(err?.status) || 500;
+      if (status >= 500) console.error('[Archive Ticket] Error:', err);
       return apiError(
         res,
-        err?.status || 500,
+        status,
         err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR,
-        err?.message || 'Failed to prepare ZIP download',
+        status >= 500 ? 'Failed to prepare ZIP download' : (err?.message || 'Failed to prepare ZIP download'),
         req.requestId
       );
     }
@@ -1105,7 +1124,7 @@ export function registerArchiveRoutes(
     } catch (err: any) {
       console.error('[Archive Stream] Failed:', err);
       if (!res.headersSent) {
-        return apiError(res, 502, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to stream ZIP archive', req.requestId);
+        return apiError(res, 502, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to stream ZIP archive', req.requestId);
       }
       try { res.end(); } catch { /* ignore */ }
     }
@@ -1133,10 +1152,32 @@ export function registerArchiveRoutes(
     if (!folderCheck.ok) {
       return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
     }
-
     const { account, accessDenied } = await resolveAuthorizedAccount(database, cleanAccountId, req.userId, !!req.isAdmin);
     if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
     if (!account) return apiError(res, 404, 'ACCOUNT_NOT_FOUND', 'Account not found', req.requestId);
+
+    if (req.tokenConfinement?.rootFolderId) {
+      if (!(await isItemWithinConfinement(req, database, account, { folderId: folderCheck.folderId || 'root' }))) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
+      for (const fId of rawFolders) {
+        const cleanF = fId.startsWith('folder:') ? fId.slice('folder:'.length) : fId;
+        if (!(await isItemWithinConfinement(req, database, account, { folderId: cleanF }))) {
+          return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+        }
+      }
+      for (const rawFileId of rawFiles) {
+        const fId = String(rawFileId || '').trim();
+        if (!fId || !isSafeProviderItemId(fId)) {
+          return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, `Invalid file identifier: ${fId}`, req.requestId);
+        }
+        const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fId, req.userId, !!req.isAdmin);
+        if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to selected file', req.requestId);
+        if (!(await isItemWithinConfinement(req, database, account, { fileId: fId, meta }))) {
+          return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+        }
+      }
+    }
 
     if (account.accountType === 'tgdrive') {
       const channelAccess = await checkTgChannelAccess(account.channelId, deps.bot);
@@ -1173,7 +1214,15 @@ export function registerArchiveRoutes(
       deps.runJobWorker?.().catch(() => {});
       return res.status(202).json({ success: true, job: deps.publicJob(job) });
     } catch (err: any) {
-      return apiError(res, err?.status || 500, err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to queue ZIP job', req.requestId);
+      const status = Number(err?.status) || 500;
+      if (status >= 500) console.error('[Archive Zip Job] Enqueue error:', err);
+      return apiError(
+        res,
+        status,
+        err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR,
+        status >= 500 ? 'Failed to queue ZIP job' : (err?.message || 'Failed to queue ZIP job'),
+        req.requestId
+      );
     }
   });
 
@@ -1191,10 +1240,13 @@ export function registerArchiveRoutes(
     if (!folderCheck.ok) {
       return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
     }
-
     const { account, accessDenied } = await resolveAuthorizedAccount(database, cleanAccountId, req.userId, !!req.isAdmin);
     if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
     if (!account) return apiError(res, 404, 'ACCOUNT_NOT_FOUND', 'Account not found', req.requestId);
+
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: folderCheck.folderId || 'root' }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
 
     if (account.accountType === 'tgdrive') {
       const channelAccess = await checkTgChannelAccess(account.channelId, deps.bot);
@@ -1207,6 +1259,9 @@ export function registerArchiveRoutes(
     if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
     if (account.accountType === 'tgdrive' && !meta) {
       return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Archive file not found', req.requestId);
+    }
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId: cleanFileId, meta }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
     }
     if (meta?.isEncrypted) {
       return apiError(res, 422, 'ENCRYPTED_OPERATION_UNSUPPORTED', 'Encrypted CYTE1 files cannot be unzipped on the server', req.requestId);
@@ -1241,7 +1296,15 @@ export function registerArchiveRoutes(
       deps.runJobWorker?.().catch(() => {});
       return res.status(202).json({ success: true, job: deps.publicJob(job) });
     } catch (err: any) {
-      return apiError(res, err?.status || 500, err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to queue unzip job', req.requestId);
+      const status = Number(err?.status) || 500;
+      if (status >= 500) console.error('[Archive Unzip Job] Enqueue error:', err);
+      return apiError(
+        res,
+        status,
+        err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR,
+        status >= 500 ? 'Failed to queue unzip job' : (err?.message || 'Failed to queue unzip job'),
+        req.requestId
+      );
     }
   });
 }

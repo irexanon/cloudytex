@@ -8,7 +8,7 @@ export interface SecuritySettingsTabsProps {
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
-const ALL_SCOPES = ['read', 'write', 'delete', 'share'] as const;
+const ALL_SCOPES = ['read', 'write', 'delete', 'share', 'drives:manage'] as const;
 
 export default function SecuritySettingsTabs({
   activeTab,
@@ -85,7 +85,13 @@ export default function SecuritySettingsTabs({
     }
   };
 
+  const hasPatConfinement = Boolean(patAccountId || patRootFolderId.trim());
+
   const toggleScope = (scope: string) => {
+    if (scope === 'drives:manage' && hasPatConfinement && !patScopes.includes(scope)) {
+      onToast('drives:manage requires an unconfined token (All linked drives & no folder lock)', 'error');
+      return;
+    }
     setPatScopes((prev) =>
       prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]
     );
@@ -95,6 +101,10 @@ export default function SecuritySettingsTabs({
     e.preventDefault();
     if (patScopes.length === 0) {
       onToast('Select at least one scope', 'error');
+      return;
+    }
+    if (patScopes.includes('drives:manage') && hasPatConfinement) {
+      onToast('drives:manage cannot be combined with account or folder confinement', 'error');
       return;
     }
     setCreatingPat(true);
@@ -284,6 +294,12 @@ export default function SecuritySettingsTabs({
       `- Upload text/markdown/json file: POST ${originUrl}/api/ai/upload-text/<accountId>  { "fileName": "...", "content": "...", "folderId": "..." }`,
       `- Upload from public URL: POST ${originUrl}/api/ai/upload-from-url/<accountId>  { "url": "https://...", "fileName": "...", "folderId": "..." }`,
       `- Share link: POST ${originUrl}/api/share  { "accountId": "...", "fileId": "..." }`,
+      ...(Array.isArray(t.scopes) && t.scopes.includes('drives:manage')
+        ? [
+            `- Register TG Drive: POST ${originUrl}/api/tgdrive/register  { "channelId": "-100...", "driveName": "..." }`,
+            `- Unlink drive: DELETE ${originUrl}/api/accounts/<accountId>`,
+          ]
+        : []),
       ``,
       `Terminal CLI (for Claude Code / Gemini CLI / Codex / Bash Agents):`,
       `- Install CLI: curl -fsSL "${originUrl}/api/cli/download" -o cloudyte.mjs`,
@@ -611,7 +627,11 @@ curl -L -H "Authorization: Bearer <TOKEN>" -O -J "${originUrl}/api/download/<acc
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <select
               value={patAccountId}
-              onChange={(e) => setPatAccountId(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPatAccountId(next);
+                if (next) setPatScopes((prev) => prev.filter((s) => s !== 'drives:manage'));
+              }}
               className="h-10 px-4 rounded-2xl bg-[var(--bg)] border border-[var(--bd)] text-xs font-semibold text-[var(--tx)] outline-none focus:border-[var(--primary)]"
             >
               <option value="">All linked drives (no account limit)</option>
@@ -625,7 +645,11 @@ curl -L -H "Authorization: Bearer <TOKEN>" -O -J "${originUrl}/api/download/<acc
               type="text"
               placeholder="Optional root folder lock (e.g. Inbox)"
               value={patRootFolderId}
-              onChange={(e) => setPatRootFolderId(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPatRootFolderId(next);
+                if (next.trim()) setPatScopes((prev) => prev.filter((s) => s !== 'drives:manage'));
+              }}
               className="h-10 px-4 rounded-2xl bg-[var(--bg)] border border-[var(--bd)] text-xs font-semibold text-[var(--tx)] outline-none focus:border-[var(--primary)]"
             />
           </div>
@@ -633,17 +657,25 @@ curl -L -H "Authorization: Bearer <TOKEN>" -O -J "${originUrl}/api/download/<acc
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex flex-wrap items-center gap-3">
               <span className="text-xs font-semibold text-[var(--sub)]">Scopes:</span>
-              {ALL_SCOPES.map((sc) => (
-                <label key={sc} className="flex items-center gap-1.5 text-xs font-medium text-[var(--tx)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={patScopes.includes(sc)}
-                    onChange={() => toggleScope(sc)}
-                    className="w-4 h-4 rounded border-[var(--bd)] accent-[var(--primary)]"
-                  />
-                  <span>{sc}</span>
-                </label>
-              ))}
+              {ALL_SCOPES.map((sc) => {
+                const isDisabled = sc === 'drives:manage' && hasPatConfinement;
+                return (
+                  <label
+                    key={sc}
+                    title={isDisabled ? 'Available only when Drive and Folder locks are empty' : undefined}
+                    className={`flex items-center gap-1.5 text-xs font-medium ${isDisabled ? 'text-[var(--sub)] opacity-50 cursor-not-allowed' : 'text-[var(--tx)] cursor-pointer'}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={patScopes.includes(sc)}
+                      disabled={isDisabled}
+                      onChange={() => toggleScope(sc)}
+                      className="w-4 h-4 rounded border-[var(--bd)] accent-[var(--primary)]"
+                    />
+                    <span>{sc}</span>
+                  </label>
+                );
+              })}
             </div>
             <button
               type="submit"

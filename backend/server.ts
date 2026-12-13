@@ -129,9 +129,20 @@ import {
   parseDeviceNameFromRequest,
   requireAuth,
   requireInteractiveSession,
+  requireInteractiveOrDriveManage,
+  resolvePublicBaseUrl,
   isFolderWithinConfinement,
+  hashSharePin,
+  verifySharePin,
+  getSharePinVersionTag,
+  getSharePinCookieName,
+  checkSharePinThrottle,
+  recordSharePinResult,
+  resetSharePinThrottleForTest,
   requireAuthOrSignedMedia,
   oauth2Client,
+  issueOAuthBrowserNonce,
+  verifyAndClearOAuthBrowserNonce,
   createOAuthState,
   consumeOAuthState,
 } from './core.ts';
@@ -146,11 +157,13 @@ import {
   tgClient,
   getTgClient,
   getTgBotPoolStatus,
+  getTestBot,
   setTestDependencies,
   getDriveClient,
   getOneDriveClient,
   resolveAuthorizedAccount,
   resolveFileMetadataForAccount,
+  isItemWithinConfinement,
   waitForDrainOrClose,
   pipeUpstreamWithAbort,
   tgStreamFile,
@@ -394,6 +407,10 @@ app.use('/api/mcp', heavyApiLimiter);
 app.use('/api/ai', heavyApiLimiter);
 app.use('/api/archive', heavyApiLimiter);
 app.use('/api/tgdrive', heavyApiLimiter);
+app.use('/api/files/move', heavyApiLimiter);
+app.use('/api/files/copy', heavyApiLimiter);
+app.use('/api/backups', heavyApiLimiter);
+app.use('/api/transfers', heavyApiLimiter);
 app.use('/api/accounts/:accountId/manifest', heavyApiLimiter);
 
 // ─── Auth routes ─────────────────────────────────────────────────────────────
@@ -403,8 +420,12 @@ app.post('/api/register', async (req, res) => {
     return res.status(400).json({ error: 'Username and password must be strings' });
   }
   const cleanUsername = username.trim();
-  if (!cleanUsername || cleanUsername.length > 128 || !password || password.length > 1024) {
-    return res.status(400).json({ error: 'Valid username and password required' });
+  const passwordBytes = Buffer.byteLength(password, 'utf8');
+  if (!cleanUsername || cleanUsername.length < 3 || cleanUsername.length > 128 || /[\x00-\x1f\x7f]/.test(cleanUsername) || !password || password.length < 8) {
+    return res.status(400).json({ error: 'Username (min 3 chars) and password (min 8 chars) are required' });
+  }
+  if (passwordBytes > 72) {
+    return res.status(400).json({ error: 'Password must not exceed 72 UTF-8 bytes' });
   }
 
   const database = db || await connectToMongo();
@@ -900,7 +921,7 @@ app.delete('/api/sessions', requireAuth, requireInteractiveSession, async (req: 
 });
 
 // ─── Personal Access Tokens ───────────────────────────────────────────────────
-const ALLOWED_PAT_SCOPES = new Set(['read', 'write', 'delete', 'share']);
+const ALLOWED_PAT_SCOPES = new Set(['read', 'write', 'delete', 'share', 'drives:manage']);
 
 app.get('/api/tokens', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
@@ -938,9 +959,15 @@ app.post('/api/tokens', requireAuth, requireInteractiveSession, async (req: any,
   if (Array.isArray(rawScopes) && rawScopes.length > 0) {
     const filtered = rawScopes.map((s: any) => String(s).trim().toLowerCase()).filter((s: string) => ALLOWED_PAT_SCOPES.has(s));
     if (filtered.length === 0) {
-      return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid token scopes; allowed: read, write, delete, share', req.requestId);
+      return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid token scopes; allowed: read, write, delete, share, drives:manage', req.requestId);
     }
     scopes = Array.from(new Set(filtered));
+  }
+  const hasConfinement =
+    (accountId !== undefined && accountId !== null && String(accountId).trim() !== '') ||
+    (rootFolderId !== undefined && rootFolderId !== null && String(rootFolderId).trim() !== '');
+  if (scopes.includes('drives:manage') && hasConfinement) {
+    return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'drives:manage scope cannot be combined with accountId or rootFolderId confinement', req.requestId);
   }
   if (accountId !== undefined && accountId !== null && accountId !== '') {
     const { account, accessDenied } = await resolveAuthorizedAccount(database, String(accountId), req.userId, req.isAdmin);
@@ -1010,7 +1037,7 @@ app.delete('/api/tokens/:tokenId', requireAuth, requireInteractiveSession, async
 });
 
 // ─── TG Drive – register a channel as an account ─────────────────────────────
-app.post('/api/tgdrive/register', requireAuth, async (req: any, res: any) => {
+app.post('/api/tgdrive/register', requireAuth, requireInteractiveOrDriveManage, async (req: any, res: any) => {
   const { channelId, driveName } = req.body || {};
   if (typeof channelId !== 'string' || !channelId.trim()) {
     return res.status(400).json({ error: 'channelId is required' });
@@ -1021,6 +1048,10 @@ app.post('/api/tgdrive/register', requireAuth, async (req: any, res: any) => {
   if (!userId) return res.status(401).json({ error: 'Authenticated user context missing' });
   const database = req.db;
   const name     = (typeof driveName === 'string' ? driveName.trim() : '') || 'TG Drive';
+  const activeBot = getTestBot() || bot;
+  if (!activeBot?.telegram) {
+    return res.status(503).json({ error: 'Telegram bot is not configured on the server' });
+  }
 
   const userDoc = await database.collection('users').findOne({ _id: req.userId });
   const linkedTgIds: string[] = Array.isArray(userDoc?.tgIds) ? userDoc.tgIds.map(String) : [];
@@ -1033,9 +1064,9 @@ app.post('/api/tgdrive/register', requireAuth, async (req: any, res: any) => {
   let chatType = 'channel';
   try {
     const [admins, botInfo, chatInfo] = await Promise.all([
-      bot!.telegram.getChatAdministrators(cleanChannelId),
-      bot!.telegram.getMe(),
-      bot!.telegram.getChat(cleanChannelId),
+      activeBot.telegram.getChatAdministrators(cleanChannelId),
+      activeBot.telegram.getMe(),
+      activeBot.telegram.getChat(cleanChannelId),
     ]);
     const isBotAdmin = admins.some((a: any) => a.user.id === botInfo.id);
     if (!isBotAdmin) return res.status(400).json({ error: 'Bot is not an admin in this channel or group' });
@@ -1068,18 +1099,36 @@ app.post('/api/tgdrive/register', requireAuth, async (req: any, res: any) => {
   const acc = await database.collection('accounts').findOne({ userId, channelId: canonicalChannelId, accountType: 'tgdrive' });
   const newAccountId = acc!._id;
 
-  // Re-link orphaned files for this user & channel
+  // Re-link orphaned files for this user & channel only (never steal orphans belonging to a different channel)
   const existingAccountIds = (await database.collection('accounts').find({ userId }, { projection: { _id: 1 } }).toArray()).map((a: any) => a._id);
+  const channelMatchFilter = {
+    accountId: { $nin: existingAccountIds },
+    userId,
+    $or: [
+      { channelId: canonicalChannelId },
+      { channelId: cleanChannelId },
+      { channelId: { $exists: false } },
+      { channelId: null },
+      { channelId: '' },
+    ],
+  };
   await database.collection('tg_files').updateMany(
-    { accountId: { $nin: existingAccountIds }, userId },
-    { $set: { accountId: newAccountId } }
+    channelMatchFilter,
+    { $set: { accountId: newAccountId, channelId: canonicalChannelId } }
   );
   await database.collection('tg_folders').updateMany(
-    { accountId: { $nin: existingAccountIds }, userId },
-    { $set: { accountId: newAccountId } }
+    channelMatchFilter,
+    { $set: { accountId: newAccountId, channelId: canonicalChannelId } }
   );
 
   clearTgChannelAccessCache(canonicalChannelId);
+  recordAuditEvent('tgdrive_registered', {
+    userId,
+    accountId: newAccountId.toString(),
+    channelId: canonicalChannelId,
+    authType: req.authType || 'session',
+    tokenId: req.tokenId || null,
+  });
   res.json({ success: true, id: newAccountId.toString(), channelId: canonicalChannelId, name, isForum, chatType });
 });
 
@@ -1132,6 +1181,9 @@ app.post('/api/tgdrive/:accountId/import', requireAuth, async (req: any, res: an
   const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, userId, req.isAdmin);
   if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
   if (!account) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Account not found', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && String(req.tokenConfinement.rootFolderId).trim() !== 'root') {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Folder-confined tokens cannot run whole-drive import', req.requestId);
+  }
   if (account.accountType !== 'tgdrive') {
     return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'JSON import is only supported for Telegram Drive accounts', req.requestId);
   }
@@ -1402,6 +1454,9 @@ app.get('/api/tgdrive/:accountId/export', requireAuth, async (req: any, res: any
   const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, userId, req.isAdmin);
   if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
   if (!account) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Account not found', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && String(req.tokenConfinement.rootFolderId).trim() !== 'root') {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Folder-confined tokens cannot export whole-drive metadata', req.requestId);
+  }
   if (account.accountType !== 'tgdrive') {
     return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'JSON export is only supported for Telegram Drive accounts', req.requestId);
   }
@@ -1643,7 +1698,8 @@ app.get('/api/storage/summary', requireAuth, async (req: any, res: any) => {
   const isAllAccounts = !accountId || typeof accountId !== 'string' || accountId === 'all' || accountId === 'root';
   if (isAllAccounts) {
     const ownerKey = String(req.userId || 'admin');
-    const allCacheKey = `storage_summary:all:${ownerKey}`;
+    const confinedAcc = req.tokenConfinement?.accountId ? String(req.tokenConfinement.accountId) : '';
+    const allCacheKey = `storage_summary:all:${ownerKey}:${confinedAcc || 'unconfined'}`;
     const cachedAll = driveCache.get(allCacheKey);
     if (cachedAll) return res.json(cachedAll);
 
@@ -1651,6 +1707,9 @@ app.get('/api/storage/summary', requireAuth, async (req: any, res: any) => {
       const query: any = {};
       if (!req.isAdmin || req.userId) {
         query.userId = req.userId;
+      }
+      if (confinedAcc) {
+        query._id = ObjectId.isValid(confinedAcc) ? new ObjectId(confinedAcc) : confinedAcc;
       }
       const accounts = await database.collection('accounts').find(query).toArray();
       const seen = new Map();
@@ -1719,7 +1778,7 @@ app.get('/api/storage/summary', requireAuth, async (req: any, res: any) => {
   }
 });
 
-app.delete('/api/accounts/:id', requireAuth, async (req: any, res: any) => {
+app.delete('/api/accounts/:id', requireAuth, requireInteractiveOrDriveManage, async (req: any, res: any) => {
   const { id }   = req.params;
   const database = req.db;
   if (!req.isAdmin && !req.userId) return res.status(401).json({ error: 'Auth context missing' });
@@ -1735,7 +1794,7 @@ app.delete('/api/accounts/:id', requireAuth, async (req: any, res: any) => {
 });
 
 // ─── Key Backup Endpoints (Zero-Knowledge E2EE) ──────────────────────────────
-app.put('/api/accounts/:accountId/encryption/key-backup', requireAuth, async (req: any, res: any) => {
+app.put('/api/accounts/:accountId/encryption/key-backup', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const { accountId } = req.params;
   const database = req.db;
   const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, req.userId, req.isAdmin);
@@ -1777,7 +1836,7 @@ app.put('/api/accounts/:accountId/encryption/key-backup', requireAuth, async (re
   });
 });
 
-app.get('/api/accounts/:accountId/encryption/key-backup', requireAuth, async (req: any, res: any) => {
+app.get('/api/accounts/:accountId/encryption/key-backup', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const { accountId } = req.params;
   const database = req.db;
   const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, req.userId, req.isAdmin);
@@ -1806,7 +1865,7 @@ app.get('/api/accounts/:accountId/encryption/key-backup', requireAuth, async (re
   });
 });
 
-app.delete('/api/accounts/:accountId/encryption/key-backup', requireAuth, async (req: any, res: any) => {
+app.delete('/api/accounts/:accountId/encryption/key-backup', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const { accountId } = req.params;
   const database = req.db;
   const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, req.userId, req.isAdmin);
@@ -1848,6 +1907,10 @@ app.get('/api/thumb/:accountId/:fileId', requireAuth, async (req: any, res: any)
     if (fileDenied) {
       res.setHeader('Cache-Control', 'private, max-age=300');
       return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+    }
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId, meta }))) {
+      res.setHeader('Cache-Control', 'no-store');
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
     }
     if (meta?.isEncrypted === true) {
       res.setHeader('Cache-Control', 'no-store');
@@ -1926,11 +1989,25 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
   if (!folderCheck.ok) {
     return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
   }
+  const confinedRoot = req.tokenConfinement?.rootFolderId
+    ? String(req.tokenConfinement.rootFolderId).trim().replace(/^\/+|\/+$/g, '')
+    : '';
+  const hasConfinedRoot = Boolean(confinedRoot && confinedRoot !== 'root');
+  const requestedFolderExplicit = typeof folderId === 'string' && folderId.trim() !== '';
+  const effectiveListFolderId = hasConfinedRoot
+    ? (requestedFolderExplicit ? folderCheck.folderId : confinedRoot)
+    : (folderCheck.folderId || 'root');
+
+  if (hasConfinedRoot && !search) {
+    if (!(await isItemWithinConfinement(req, database, account, { folderId: effectiveListFolderId }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
+  }
 
   try {
     // ── TG Drive ──────────────────────────────────────────────────────────────
     if (account.accountType === 'tgdrive') {
-      const currentFolder = folderCheck.folderId === 'root' ? '' : folderCheck.folderId;
+      const currentFolder = effectiveListFolderId === 'root' ? '' : effectiveListFolderId;
 
       let limit = parseInt(req.query.limit as string, 10);
       if (isNaN(limit) || limit < 1) limit = 100;
@@ -1951,19 +2028,35 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
       }
 
       const fileFilter: any = { accountId: account._id, trashed: { $ne: true } };
+      const andClauses: any[] = [];
       if (search) {
         const escaped = escapeRegex(search as string);
         // Never search inside encryptedMetadata; only match on name (which is opaque for encrypted files)
         fileFilter.name = new RegExp(escaped, 'i');
+        if (hasConfinedRoot) {
+          andClauses.push({
+            $or: [
+              { folder: confinedRoot },
+              { folder: new RegExp(`^${escapeRegex(confinedRoot)}/`) },
+            ],
+          });
+        }
       } else {
         fileFilter.folder = currentFolder;
       }
 
       if (cursorDate !== null && cursorId !== null) {
-        fileFilter.$or = [
-          { date: { $lt: cursorDate } },
-          { date: cursorDate, _id: { $lt: cursorId } }
-        ];
+        andClauses.push({
+          $or: [
+            { date: { $lt: cursorDate } },
+            { date: cursorDate, _id: { $lt: cursorId } },
+          ],
+        });
+      }
+      if (andClauses.length === 1) {
+        Object.assign(fileFilter, andClauses[0]);
+      } else if (andClauses.length > 1) {
+        fileFilter.$and = andClauses;
       }
 
       // Fetch limit + 1 items to determine next cursor
@@ -2012,7 +2105,7 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
 
     // ── External Drives (OneDrive / Google Drive) ──────────────────────────
     const cursorStr = typeof cursor === 'string' && cursor.trim() ? cursor.trim() : null;
-    const cacheKey = `api:${account.accountType}:${accountId}:${folderId || 'root'}:${search || 'none'}:${cursorStr || 'first'}`;
+    const cacheKey = `api:${account.accountType}:${accountId}:${effectiveListFolderId || 'root'}:${confinedRoot || 'unconfined'}:${search || 'none'}:${cursorStr || 'first'}`;
     const cached = search ? null : driveCache.get(cacheKey);
     if (cached) {
       const cachedCursor = driveCache.get(`${cacheKey}:cursor`) as string | undefined;
@@ -2026,11 +2119,14 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
       const c = await getOneDriveClient(account.tokens || account.credentials, account._id.toString());
       if (search) {
         const encodedSearch = encodeOneDriveSearchTerm(search);
-        const searchReq = c.api(`/me/drive/root/search(q='${encodedSearch}')`);
+        const searchBase = hasConfinedRoot
+          ? `/me/drive/items/${encodeURIComponent(confinedRoot)}`
+          : '/me/drive/root';
+        const searchReq = c.api(`${searchBase}/search(q='${encodedSearch}')`);
         const r = typeof searchReq.top === 'function' ? await searchReq.top(200).get() : await searchReq.get();
         rawFiles = (r.value || []).map((f: any) => ({ id: f.id, name: f.name, mimeType: f.folder ? 'folder' : (f.file?.mimeType || ''), size: f.size, modifiedTime: f.lastModifiedDateTime, createdTime: f.createdDateTime, webViewLink: f.webUrl }));
       } else {
-        const effectiveFolderId = folderCheck.folderId || 'root';
+        const effectiveFolderId = effectiveListFolderId || 'root';
         if (effectiveFolderId !== 'root' && !isSafeProviderItemId(effectiveFolderId)) {
           return apiError(res, 400, 'BAD_REQUEST', 'Invalid folder identifier', req.requestId);
         }
@@ -2065,7 +2161,7 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
       if (search) {
         qParts.push(`name contains '${escapeDriveQueryValue(String(search))}'`);
       } else {
-        const effectiveFolderId = folderCheck.folderId || 'root';
+        const effectiveFolderId = effectiveListFolderId || 'root';
         if (effectiveFolderId !== 'root' && !isSafeProviderItemId(effectiveFolderId)) {
           return apiError(res, 400, 'BAD_REQUEST', 'Invalid folder identifier', req.requestId);
         }
@@ -2083,6 +2179,15 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
         res.setHeader('X-Next-Cursor', nextPageCursor);
       }
       rawFiles = list.data.files || [];
+      if (search && hasConfinedRoot && rawFiles.length > 0) {
+        const filtered: any[] = [];
+        for (const f of rawFiles) {
+          if (await isItemWithinConfinement(req, database, account, { fileId: String(f.id) })) {
+            filtered.push(f);
+          }
+        }
+        rawFiles = filtered;
+      }
     }
 
     const rawIds = rawFiles.map((f: any) => String(f.id)).filter(Boolean);
@@ -2191,6 +2296,10 @@ app.delete('/api/files/:fileId', requireAuth, async (req: any, res: any) => {
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
   try {
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
+
     if (isPermanent) {
       try {
         await permanentlyDeleteSingleFile(database, account, fileId, userId, !!req.isAdmin);
@@ -2208,6 +2317,9 @@ app.delete('/api/files/:fileId', requireAuth, async (req: any, res: any) => {
       const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, req.isAdmin, true);
       if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
       if (!meta) return res.status(404).json({ error: 'File not found' });
+      if (!isFolderWithinConfinement(req, meta.folder || '')) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
 
       await database.collection('tg_files').updateOne(
         { _id: meta._id },
@@ -2266,9 +2378,18 @@ app.get('/api/trash', requireAuth, async (req: any, res: any) => {
     if (!accountId || accountId === 'all' || accountId === 'root') {
       const accQuery: any = {};
       if (!req.isAdmin || userId) accQuery.userId = userId;
+      if (req.tokenConfinement?.accountId) {
+        const confinedId = String(req.tokenConfinement.accountId);
+        accQuery._id = ObjectId.isValid(confinedId) ? new ObjectId(confinedId) : confinedId;
+      }
       const accounts = await database.collection('accounts').find(accQuery).toArray();
       const lists = await Promise.all(
-        accounts.map((acc: any) => listTrashForAccount(database, acc).catch(() => []))
+        accounts.map(async (acc: any) => {
+          const items = await listTrashForAccount(database, acc).catch(() => []);
+          return acc.accountType === 'tgdrive' && req.tokenConfinement?.rootFolderId
+            ? items.filter((it: any) => isFolderWithinConfinement(req, it.folder || ''))
+            : items;
+        })
       );
       const merged = lists.flat().sort((a: any, b: any) => (b.trashedAt || 0) - (a.trashedAt || 0));
       return res.json(merged);
@@ -2280,7 +2401,10 @@ app.get('/api/trash', requireAuth, async (req: any, res: any) => {
     if (!account) return res.status(404).json({ error: 'Account not found' });
 
     const items = await listTrashForAccount(database, account);
-    return res.json(items);
+    const filtered = account.accountType === 'tgdrive' && req.tokenConfinement?.rootFolderId
+      ? items.filter((it: any) => isFolderWithinConfinement(req, it.folder || ''))
+      : items;
+    return res.json(filtered);
   } catch (err: any) {
     console.error('List trash error:', err);
     return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to load trash', req.requestId);
@@ -2302,10 +2426,17 @@ app.post('/api/trash/restore', requireAuth, async (req: any, res: any) => {
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
   try {
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
+
     if (account.accountType === 'tgdrive') {
       const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, req.isAdmin, true);
       if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
       if (!meta) return res.status(404).json({ error: 'File not found in trash' });
+      if (!isFolderWithinConfinement(req, meta.folder || '')) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
 
       await database.collection('tg_files').updateOne(
         { _id: meta._id },
@@ -2353,13 +2484,18 @@ app.delete('/api/trash/:fileId', requireAuth, async (req: any, res: any) => {
   if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
   try {
     await permanentlyDeleteSingleFile(database, account, fileId, userId, !!req.isAdmin);
     return res.json({ success: true, deletedPermanently: true, fileId });
   } catch (e: any) {
     if (e.status === 403) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', e.message, req.requestId);
     if (e.status === 404) return res.status(404).json({ error: e.message });
-    return res.status(500).json({ error: e.message });
+    console.error('Permanent trash delete error:', e);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to permanently delete file', req.requestId);
   }
 });
 
@@ -2373,6 +2509,10 @@ app.delete('/api/trash', requireAuth, async (req: any, res: any) => {
     if (!accountId || accountId === 'all' || accountId === 'root') {
       const accQuery: any = {};
       if (!req.isAdmin || userId) accQuery.userId = userId;
+      if (req.tokenConfinement?.accountId) {
+        const confinedId = String(req.tokenConfinement.accountId);
+        accQuery._id = ObjectId.isValid(confinedId) ? new ObjectId(confinedId) : confinedId;
+      }
       targetAccounts = await database.collection('accounts').find(accQuery).toArray();
     } else {
       const { account, accessDenied, invalidId } = await resolveAuthorizedAccount(database, accountId as string, userId, req.isAdmin);
@@ -2385,7 +2525,17 @@ app.delete('/api/trash', requireAuth, async (req: any, res: any) => {
     let deletedCount = 0;
     for (const acc of targetAccounts) {
       const items = await listTrashForAccount(database, acc).catch(() => []);
-      for (const item of items) {
+      const confinedItems: any[] = [];
+      for (const it of items) {
+        if (req.tokenConfinement?.rootFolderId) {
+          const allowed = acc.accountType === 'tgdrive'
+            ? isFolderWithinConfinement(req, it.folder || '')
+            : await isItemWithinConfinement(req, database, acc, { fileId: String(it.id) });
+          if (!allowed) continue;
+        }
+        confinedItems.push(it);
+      }
+      for (const item of confinedItems) {
         try {
           await permanentlyDeleteSingleFile(database, acc, String(item.id), userId, !!req.isAdmin);
           deletedCount++;
@@ -2419,6 +2569,9 @@ app.patch('/api/files/:fileId', requireAuth, async (req: any, res: any) => {
 
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, req.isAdmin);
   if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId, meta }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
 
   if (meta?.isEncrypted === true) {
     const opaqueErr = validateOpaqueFilename(name);
@@ -2471,6 +2624,10 @@ app.post('/api/folders', requireAuth, async (req: any, res: any) => {
   const folderCheck = validateSafeFolderId(parentId);
   if (!folderCheck.ok) return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
 
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: folderCheck.folderId || 'root' }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
   try {
     let createdFolder: { id: string; name: string } = { id: '', name };
     if (account.accountType === 'tgdrive') {
@@ -2492,6 +2649,7 @@ app.post('/api/folders', requireAuth, async (req: any, res: any) => {
         {
           $set: {
             accountId: account._id,
+            channelId: String(account.channelId || ''),
             userId: String(userId || account.userId || ''),
             name,
             path: folderPath,
@@ -2585,6 +2743,9 @@ app.post('/api/upload-sessions/:accountId', requireAuth, async (req: any, res: a
     return apiError(res, validation.error.status, validation.error.code, validation.error.message, req.requestId);
   }
   const spec = validation.spec;
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, req.db, account, { folderId: spec.folderId || 'root' }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
 
   if (!hasTempDiskHeadroom(spec.size)) {
     return apiError(res, 507, 'INSUFFICIENT_STORAGE', 'Server temporary storage is too low for this upload', req.requestId);
@@ -2614,75 +2775,105 @@ app.post('/api/upload-sessions/:accountId', requireAuth, async (req: any, res: a
     }
   }
 
-  const sessions = req.db.collection('upload_sessions');
-  const existing = await sessions.findOne({ userId: String(req.userId || ''), accountId, idempotencyKey, status: { $in: ['active', 'paused', 'completed', 'completing'] } });
-  if (existing) {
-    await expireUploadSessionIfNeeded(sessions, existing);
-    if (existing.status !== 'expired' && existing.status !== 'retained-expired') {
-      if (
-        existing.totalBytes !== spec.size ||
-        existing.fileName !== spec.fileName ||
-        Boolean(existing.isEncrypted) !== spec.isEncrypted ||
-        (existing.checksum && spec.checksum && existing.checksum !== spec.checksum) ||
-        (spec.isEncrypted && existing.encryptionKeyId !== spec.encryptionKeyId)
-      ) {
-        return apiError(res, 409, 'IDEMPOTENCY_KEY_REUSED', 'Idempotency key is already bound to different upload metadata', req.requestId);
+  const sanitizeProviderMetadata = (raw: unknown): Record<string, string | number | boolean | null> | null => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out: Record<string, string | number | boolean | null> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (count >= 20) break;
+      if (!/^[A-Za-z0-9_.-]{1,64}$/.test(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (v === null) {
+        out[k] = null;
+        count++;
+      } else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+        out[k] = v;
+        count++;
+      } else if (typeof v === 'string') {
+        out[k] = v.slice(0, 256);
+        count++;
       }
-      return res.json(publicUploadSession(existing));
     }
-  }
-
-  if (!req.isAdmin && req.userId && MAX_DAILY_UPLOAD_BYTES_PER_USER > 0) {
-    const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const recentSessions = await sessions.find({
-      userId: String(req.userId),
-      createdAt: { $gt: dayAgo },
-      status: { $in: ['active', 'paused', 'completing', 'completed'] },
-    }).toArray();
-    const usedToday = recentSessions.reduce((sum: number, s: any) => sum + (Number(s.totalBytes) || 0), 0);
-    if (usedToday + spec.size > MAX_DAILY_UPLOAD_BYTES_PER_USER) {
-      return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Daily upload byte quota exceeded for this user', req.requestId, true);
+    if (count === 0) return null;
+    try {
+      if (Buffer.byteLength(JSON.stringify(out), 'utf8') > 4096) return null;
+    } catch {
+      return null;
     }
-  }
-
-  const requestedChunk = Number(desiredChunkSize);
-  const chunkSize = Number.isFinite(requestedChunk) && requestedChunk > 0 ? Math.max(256 * 1024, Math.min(16 * 1024 * 1024, requestedChunk)) : 8 * 1024 * 1024;
-  const session = {
-    sessionId: uploadSessionId(),
-    userId: String(req.userId || ''),
-    accountId,
-    folderId: spec.folderId,
-    fileName: spec.fileName,
-    mimeType: spec.mimeType,
-    totalBytes: spec.size,
-    receivedBytes: 0,
-    chunkSize,
-    checksum: spec.checksum,
-    idempotencyKey,
-    providerType: resolvedProviderType,
-    providerSession: null,
-    providerMetadata: req.body.providerMetadata || null,
-    isEncrypted: spec.isEncrypted,
-    encryptionFormatVersion: spec.encryptionFormatVersion,
-    encryptionKeyId: spec.encryptionKeyId,
-    encryptedMetadata: spec.encryptedMetadata,
-    opaqueRemoteName: spec.opaqueRemoteName,
-    encryptedSizeBytes: spec.encryptedSizeBytes,
-    committedChunks: [],
-    expiresAt: new Date(Date.now() + UPLOAD_SESSION_TTL_MS),
-    providerResumable: resolvedProviderType !== 'telegram',
-    providerCancellable: resolvedProviderType === 'onedrive',
-    tempPath: path.join(TEMP_DIR, `transfer_${nanoid(18)}.part`),
-    status: 'active',
-    createdAt: new Date(),
-    updatedAt: new Date(),
+    return out;
   };
-  await sessions.insertOne(session);
-  if (session.totalBytes === 0) {
-    fs.mkdirSync(path.dirname(session.tempPath), { recursive: true });
-    fs.writeFileSync(session.tempPath, Buffer.alloc(0));
-  }
-  return res.status(201).json(publicUploadSession(session));
+
+  const quotaLockKey = `daily-upload-quota:${String(req.userId || 'anon')}`;
+  return withSessionLock(quotaLockKey, async () => {
+    const sessions = req.db.collection('upload_sessions');
+    const existing = await sessions.findOne({ userId: String(req.userId || ''), accountId, idempotencyKey, status: { $in: ['active', 'paused', 'completed', 'completing'] } });
+    if (existing) {
+      await expireUploadSessionIfNeeded(sessions, existing);
+      if (existing.status !== 'expired' && existing.status !== 'retained-expired') {
+        if (
+          existing.totalBytes !== spec.size ||
+          existing.fileName !== spec.fileName ||
+          Boolean(existing.isEncrypted) !== spec.isEncrypted ||
+          (existing.checksum && spec.checksum && existing.checksum !== spec.checksum) ||
+          (spec.isEncrypted && existing.encryptionKeyId !== spec.encryptionKeyId)
+        ) {
+          return apiError(res, 409, 'IDEMPOTENCY_KEY_REUSED', 'Idempotency key is already bound to different upload metadata', req.requestId);
+        }
+        return res.json(publicUploadSession(existing));
+      }
+    }
+
+    if (!req.isAdmin && req.userId && MAX_DAILY_UPLOAD_BYTES_PER_USER > 0) {
+      const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const recentSessions = await sessions.find({
+        userId: String(req.userId),
+        createdAt: { $gt: dayAgo },
+        status: { $in: ['active', 'paused', 'completing', 'completed'] },
+      }).toArray();
+      const usedToday = recentSessions.reduce((sum: number, s: any) => sum + (Number(s.totalBytes) || 0), 0);
+      if (usedToday + spec.size > MAX_DAILY_UPLOAD_BYTES_PER_USER) {
+        return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Daily upload byte quota exceeded for this user', req.requestId, true);
+      }
+    }
+
+    const requestedChunk = Number(desiredChunkSize);
+    const chunkSize = Number.isFinite(requestedChunk) && requestedChunk > 0 ? Math.max(256 * 1024, Math.min(16 * 1024 * 1024, requestedChunk)) : 8 * 1024 * 1024;
+    const session = {
+      sessionId: uploadSessionId(),
+      userId: String(req.userId || ''),
+      accountId,
+      folderId: spec.folderId,
+      fileName: spec.fileName,
+      mimeType: spec.mimeType,
+      totalBytes: spec.size,
+      receivedBytes: 0,
+      chunkSize,
+      checksum: spec.checksum,
+      idempotencyKey,
+      providerType: resolvedProviderType,
+      providerSession: null,
+      providerMetadata: sanitizeProviderMetadata(req.body?.providerMetadata),
+      isEncrypted: spec.isEncrypted,
+      encryptionFormatVersion: spec.encryptionFormatVersion,
+      encryptionKeyId: spec.encryptionKeyId,
+      encryptedMetadata: spec.encryptedMetadata,
+      opaqueRemoteName: spec.opaqueRemoteName,
+      encryptedSizeBytes: spec.encryptedSizeBytes,
+      committedChunks: [],
+      expiresAt: new Date(Date.now() + UPLOAD_SESSION_TTL_MS),
+      providerResumable: resolvedProviderType !== 'telegram',
+      providerCancellable: resolvedProviderType === 'onedrive',
+      tempPath: path.join(TEMP_DIR, `transfer_${nanoid(18)}.part`),
+      status: 'active',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    await sessions.insertOne(session);
+    if (session.totalBytes === 0) {
+      fs.mkdirSync(path.dirname(session.tempPath), { recursive: true });
+      fs.writeFileSync(session.tempPath, Buffer.alloc(0));
+    }
+    return res.status(201).json(publicUploadSession(session));
+  });
 });
 app.get('/api/upload-sessions/:sessionId', requireAuth, async (req: any, res: any) => {
   const sessions = req.db.collection('upload_sessions');
@@ -2732,7 +2923,34 @@ app.post('/api/upload-sessions/:sessionId/resume', requireAuth, async (req: any,
   session.expiresAt = expiresAt;
   return res.json(publicUploadSession(session));
 }));
-app.put('/api/upload-sessions/:sessionId/chunks', requireAuth, upload.single('chunk'), async (req: any, res: any) => withSessionLock(req.params.sessionId, async () => {
+const preValidateChunkUpload = async (req: any, res: any, next: any) => {
+  try {
+    const sessions = req.db.collection('upload_sessions');
+    const { session, accessDenied } = await resolveUploadSessionForRequest(req, req.params.sessionId);
+    if (accessDenied) {
+      return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this upload session', req.requestId);
+    }
+    if (!session) {
+      return apiError(res, 404, 'UPLOAD_SESSION_NOT_FOUND', 'Upload session not found', req.requestId);
+    }
+    await expireUploadSessionIfNeeded(sessions, session);
+    if (session.status === 'expired') {
+      return apiError(res, 410, 'UPLOAD_SESSION_EXPIRED', 'Upload session expired', req.requestId, true);
+    }
+    if (session.status !== 'active') {
+      return apiError(res, 409, 'UPLOAD_SESSION_NOT_ACTIVE', `Upload session is ${session.status}`, req.requestId);
+    }
+    const declaredLen = Number(req.header('Content-Length') || 0);
+    if (!hasTempDiskHeadroom(Number.isFinite(declaredLen) && declaredLen > 0 ? declaredLen : 0)) {
+      return apiError(res, 507, 'INSUFFICIENT_STORAGE', 'Server temporary storage is too low for this chunk', req.requestId);
+    }
+    return next();
+  } catch (err: any) {
+    console.error('Pre-chunk validation error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to validate chunk upload', req.requestId);
+  }
+};
+app.put('/api/upload-sessions/:sessionId/chunks', requireAuth, preValidateChunkUpload, upload.single('chunk'), async (req: any, res: any) => withSessionLock(req.params.sessionId, async () => {
   const sessions = req.db.collection('upload_sessions');
   const { session, accessDenied } = await resolveUploadSessionForRequest(req, req.params.sessionId);
   const chunk = req.file;
@@ -3045,7 +3263,36 @@ app.delete('/api/upload-sessions/:sessionId', requireAuth, async (req: any, res:
   return res.status(204).end();
 }));
 // ─── 6. Upload ─────────────────────────────────────────────────────────────────
-app.post('/api/upload/:accountId', requireAuth, upload.single('file'), async (req: any, res: any) => {
+const preValidateAccountUpload = async (req: any, res: any, next: any) => {
+  try {
+    const { accountId } = req.params;
+    const { account, accessDenied } = await resolveAuthorizedAccount(req.db, accountId, req.userId, req.isAdmin);
+    if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
+    if (!account) return apiError(res, 404, 'ACCOUNT_NOT_FOUND', 'Account not found', req.requestId);
+    const declaredLen = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(declaredLen) && declaredLen > 0) {
+      if (declaredLen > MAX_UPLOAD_BYTES + 128 * 1024) {
+        return apiError(res, 413, 'FILE_TOO_LARGE', 'Uploaded file exceeds maximum allowed size', req.requestId);
+      }
+      if (!hasTempDiskHeadroom(declaredLen)) {
+        return apiError(res, 507, 'INSUFFICIENT_STORAGE', 'Server temporary storage is too low for this upload', req.requestId);
+      }
+    }
+    if (req.tokenConfinement?.rootFolderId && typeof req.query?.folderId === 'string' && req.query.folderId.trim()) {
+      const fCheck = validateSafeFolderId(req.query.folderId);
+      if (fCheck.ok && !(await isItemWithinConfinement(req, req.db, account, { folderId: fCheck.folderId || 'root' }))) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
+    }
+    req.preValidatedAccount = account;
+    return next();
+  } catch (err: any) {
+    console.error('Pre-upload validation error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to validate upload request', req.requestId);
+  }
+};
+
+app.post('/api/upload/:accountId', requireAuth, preValidateAccountUpload, upload.single('file'), async (req: any, res: any) => {
   const { accountId } = req.params;
   const body          = req.body || {};
   const file          = req.file;
@@ -3072,12 +3319,7 @@ app.post('/api/upload/:accountId', requireAuth, upload.single('file'), async (re
     return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, slot.reason || 'Too many concurrent uploads', req.requestId, true);
   }
 
-  const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, userId, req.isAdmin);
-  if (accessDenied) {
-    cleanupTemp();
-    slot.release();
-    return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
-  }
+  const account = req.preValidatedAccount || (await resolveAuthorizedAccount(database, accountId, userId, req.isAdmin)).account;
   if (!account) {
     cleanupTemp();
     slot.release();
@@ -3114,6 +3356,41 @@ app.post('/api/upload/:accountId', requireAuth, upload.single('file'), async (re
     return apiError(res, validation.error.status, validation.error.code, validation.error.message, req.requestId);
   }
   const spec = validation.spec;
+
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: spec.folderId || 'root' }))) {
+    cleanupTemp();
+    slot.release();
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
+  if (!req.isAdmin && userId && MAX_DAILY_UPLOAD_BYTES_PER_USER > 0) {
+    const quotaOk = await withSessionLock(`daily-upload-quota:${String(userId)}`, async () => {
+      const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const recentSessions = await database.collection('upload_sessions').find({
+        userId: String(userId),
+        createdAt: { $gt: dayAgo },
+        status: { $in: ['active', 'paused', 'completing', 'completed'] },
+      }).toArray();
+      const usedToday = recentSessions.reduce((sum: number, s: any) => sum + (Number(s.totalBytes) || 0), 0);
+      if (usedToday + spec.size > MAX_DAILY_UPLOAD_BYTES_PER_USER) return false;
+      await database.collection('upload_sessions').insertOne({
+        sessionId: `direct_${nanoid(16)}`,
+        userId: String(userId),
+        accountId: String(account._id),
+        totalBytes: spec.size,
+        status: 'completed',
+        kind: 'direct_upload',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      return true;
+    });
+    if (!quotaOk) {
+      cleanupTemp();
+      slot.release();
+      return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Daily upload byte quota exceeded for this user', req.requestId, true);
+    }
+  }
 
   try {
     if (spec.checksum) {
@@ -3195,6 +3472,9 @@ app.get('/api/media-link/:accountId/:fileId', requireAuth, async (req: any, res:
 
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, req.userId, req.isAdmin);
   if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId, meta }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
   if (account.accountType === 'tgdrive' && !meta) {
     return apiError(res, 404, 'NOT_FOUND', 'File not found', req.requestId);
   }
@@ -3204,9 +3484,8 @@ app.get('/api/media-link/:accountId/:fileId', requireAuth, async (req: any, res:
 
   const expiresAt = Date.now() + 10 * 60 * 1000;
   const sig = signMediaRequest(accountId, fileId, expiresAt);
-  const envBase = (process.env.APP_URL || '').replace(/\/$/, '');
-  const reqHost = req.get('host');
-  const resolvedBaseUrl = envBase || (reqHost ? `${req.protocol}://${reqHost}` : '');
+  const resolvedBaseUrl = resolvePublicBaseUrl(req);
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ url: `${resolvedBaseUrl}/api/download/${encodeURIComponent(accountId)}/${encodeURIComponent(fileId)}?exp=${expiresAt}&sig=${encodeURIComponent(sig)}`, expiresAt });
 });
 
@@ -3245,6 +3524,9 @@ async function handleDownloadRequest(req: any, res: any, isHead = false) {
 
     const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, req.isAdmin || isSigned);
     if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+    if (!isSigned && req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId, meta }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-Accel-Buffering', 'no');
@@ -3451,6 +3733,9 @@ app.post('/api/download-tickets', requireAuth, async (req: any, res: any) => {
 
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, req.userId, req.isAdmin);
   if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId, meta }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
   if (account.accountType === 'tgdrive' && !meta) {
     return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'File not found', req.requestId);
   }
@@ -3477,9 +3762,8 @@ app.post('/api/download-tickets', requireAuth, async (req: any, res: any) => {
     expiresAt,
   });
   recordAuditEvent('download_ticket_created', { userId: req.userId ? String(req.userId) : null, accountId: String(account._id), fileId: String(fileId), singleUse: Boolean(singleUse) });
-  const envBase = (process.env.APP_URL || '').replace(/\/$/, '');
-  const reqHost = req.get('host');
-  const resolvedBaseUrl = envBase || (reqHost ? `${req.protocol}://${reqHost}` : '');
+  const resolvedBaseUrl = resolvePublicBaseUrl(req);
+  res.setHeader('Cache-Control', 'no-store');
   res.status(201).json({
     ticket,
     downloadUrl: `${resolvedBaseUrl}/api/download/ticket/${encodeURIComponent(ticket)}`,
@@ -3495,6 +3779,15 @@ app.delete('/api/download-tickets/:ticket', requireAuth, async (req: any, res: a
   if (!req.isAdmin && req.userId) query.userId = String(req.userId);
   const existing = await database.collection('download_tickets').findOne(query);
   if (!existing) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Download ticket not found', req.requestId);
+  if (req.tokenConfinement?.accountId && String(existing.accountId || '') !== String(req.tokenConfinement.accountId)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+  }
+  if (req.tokenConfinement?.rootFolderId && existing.accountId && existing.fileId) {
+    const { account: ticketAcc } = await resolveAuthorizedAccount(database, String(existing.accountId), req.userId, req.isAdmin);
+    if (!ticketAcc || !(await isItemWithinConfinement(req, database, ticketAcc, { fileId: String(existing.fileId) }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
+  }
   await database.collection('download_tickets').updateOne({ _id: existing._id }, { $set: { revoked: true, revokedAt: new Date() } });
   recordAuditEvent('download_ticket_revoked', { userId: req.userId ? String(req.userId) : null, ticket });
   res.json({ success: true, revokedTicket: ticket });
@@ -3565,9 +3858,6 @@ app.post('/api/upload-from-url', requireAuth, async (req: any, res: any) => {
   if (!folderCheck.ok) {
     return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
   }
-  if (!isFolderWithinConfinement(req, folderCheck.folderId)) {
-    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
-  }
 
   const cleanFileName = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : undefined;
   if (cleanFileName) {
@@ -3581,6 +3871,9 @@ app.post('/api/upload-from-url', requireAuth, async (req: any, res: any) => {
   if (invalidId) return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid accountId', req.requestId);
   if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
   if (!account) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Account not found', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: folderCheck.folderId || 'root' }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
   if (!transferProviderType(account.accountType)) {
     return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Selected drive provider does not support uploads', req.requestId);
   }
@@ -3647,9 +3940,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
   if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
-  const envBase = (process.env.APP_URL || '').replace(/\/$/, '');
-  const reqHost = req.get('host');
-  const shareBase = envBase || (reqHost ? `${req.protocol}://${reqHost}` : '');
+  const shareBase = resolvePublicBaseUrl(req);
 
   let expiresAt: Date | null = null;
   if (rawExpiresAt) {
@@ -3660,6 +3951,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
   }
   const cleanMaxDownloads = Number.isFinite(Number(maxDownloads)) && Number(maxDownloads) > 0 ? Math.floor(Number(maxDownloads)) : null;
   const cleanPin = typeof pin === 'string' && pin.trim() ? pin.trim().slice(0, 32) : null;
+  const cleanPinHash = cleanPin ? await hashSharePin(cleanPin) : null;
 
   const rawItemId = typeof explicitFolderId === 'string' && explicitFolderId.trim()
     ? explicitFolderId.trim()
@@ -3680,7 +3972,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
           return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
         }
         canonicalFolderId = folderCheck.folderId === 'root' ? '' : folderCheck.folderId;
-        if (!isFolderWithinConfinement(req, canonicalFolderId)) {
+        if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: canonicalFolderId || 'root' }))) {
           return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
         }
         if (canonicalFolderId) {
@@ -3707,7 +3999,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
           return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid folder identifier', req.requestId);
         }
         canonicalFolderId = rawItemId;
-        if (!isFolderWithinConfinement(req, canonicalFolderId)) {
+        if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: canonicalFolderId }))) {
           return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
         }
         if (canonicalFolderId !== 'root') {
@@ -3725,7 +4017,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
           return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid folder identifier', req.requestId);
         }
         canonicalFolderId = rawItemId;
-        if (!isFolderWithinConfinement(req, canonicalFolderId)) {
+        if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: canonicalFolderId }))) {
           return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
         }
         if (canonicalFolderId !== 'root') {
@@ -3758,7 +4050,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
         expiresAt,
         maxDownloads: cleanMaxDownloads,
         downloadCount: 0,
-        pin: cleanPin,
+        pinHash: cleanPinHash,
         createdAt: new Date().toISOString(),
       });
       recordAuditEvent('share_created', {
@@ -3785,15 +4077,15 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
 
     const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, req.isAdmin);
     if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId, meta }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
     if (meta?.isEncrypted === true) {
       return apiError(res, 409, 'ENCRYPTED_SHARE_UNSUPPORTED', 'Encrypted file sharing is not supported', req.requestId);
     }
 
     if (account.accountType === 'tgdrive') {
       if (!meta) return res.status(404).json({ error: 'File not found' });
-      if (!isFolderWithinConfinement(req, meta.folder || '')) {
-        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
-      }
       let shareId = typeof meta.shareId === 'string' && meta.shareId.length >= 16 ? meta.shareId : '';
       if (!shareId) {
         shareId = generateShareId();
@@ -3814,8 +4106,11 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
             allowDownload: Boolean(allowDownload),
             expiresAt,
             maxDownloads: cleanMaxDownloads,
-            pin: cleanPin,
+            pinHash: cleanPinHash,
             updatedAt: new Date(),
+          },
+          $unset: {
+            pin: '',
           },
           $setOnInsert: {
             downloadCount: 0,
@@ -3842,7 +4137,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
       expiresAt,
       maxDownloads: cleanMaxDownloads,
       downloadCount: 0,
-      pin: cleanPin,
+      pinHash: cleanPinHash,
       createdAt: new Date().toISOString(),
     });
     recordAuditEvent('share_created', { userId: userId ? String(userId) : null, accountId: String(account._id), fileId: String(fileId), shareId });
@@ -3859,9 +4154,28 @@ app.get('/api/shares', requireAuth, async (req: any, res: any) => {
   if (!req.isAdmin && req.userId) query.userId = String(req.userId);
   if (req.tokenConfinement?.accountId) {
     const confinedId = String(req.tokenConfinement.accountId);
-    query.accountId = ObjectId.isValid(confinedId) ? { $in: [new ObjectId(confinedId), confinedId] } : confinedId;
+    query.accountId = ObjectId.isValid(confinedId) ? new ObjectId(confinedId) : confinedId;
   }
-  const shares = await database.collection('shares').find(query).sort({ createdAt: -1 }).limit(100).toArray();
+  const rawShares = await database.collection('shares').find(query).sort({ createdAt: -1 }).limit(100).toArray();
+  let shares = rawShares;
+  if (req.tokenConfinement?.rootFolderId && String(req.tokenConfinement.rootFolderId).trim() !== 'root') {
+    const filtered: any[] = [];
+    const accCache = new Map<string, any>();
+    for (const s of rawShares) {
+      const accIdStr = String(s.accountId || '');
+      let acc = accCache.get(accIdStr);
+      if (acc === undefined) {
+        acc = ObjectId.isValid(accIdStr) ? await database.collection('accounts').findOne({ _id: new ObjectId(accIdStr) }) : null;
+        accCache.set(accIdStr, acc);
+      }
+      if (!acc) continue;
+      const ok = s.shareType === 'folder'
+        ? await isItemWithinConfinement(req, database, acc, { folderId: String(s.folderId || s.fileId || 'root') })
+        : await isItemWithinConfinement(req, database, acc, { fileId: String(s.fileId || '') });
+      if (ok) filtered.push(s);
+    }
+    shares = filtered;
+  }
   res.json(shares.map((s: any) => ({
     shareId: s.shareId,
     shareType: s.shareType === 'folder' ? 'folder' : 'file',
@@ -3873,7 +4187,7 @@ app.get('/api/shares', requireAuth, async (req: any, res: any) => {
     expiresAt: s.expiresAt ? new Date(s.expiresAt).toISOString() : null,
     maxDownloads: s.maxDownloads ?? null,
     downloadCount: s.downloadCount || 0,
-    hasPin: Boolean(s.pin),
+    hasPin: Boolean(s.pinHash || s.pin),
     createdAt: s.createdAt,
   })));
 });
@@ -3889,6 +4203,23 @@ app.delete('/api/share/:shareId', requireAuth, async (req: any, res: any) => {
   const ownerId = share?.userId || tgMeta?.userId;
   if (!req.isAdmin && (!ownerId || String(ownerId) !== String(req.userId || ''))) {
     return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to this share', req.requestId);
+  }
+  const targetAccountIdStr = String(share?.accountId || tgMeta?.accountId || '');
+  if (req.tokenConfinement?.accountId && targetAccountIdStr !== String(req.tokenConfinement.accountId)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+  }
+  if (req.tokenConfinement?.rootFolderId && String(req.tokenConfinement.rootFolderId).trim() !== 'root') {
+    const acc = ObjectId.isValid(targetAccountIdStr)
+      ? await database.collection('accounts').findOne({ _id: new ObjectId(targetAccountIdStr) })
+      : null;
+    const withinScope = acc
+      ? (share?.shareType === 'folder'
+          ? await isItemWithinConfinement(req, database, acc, { folderId: String(share.folderId || share.fileId || 'root') })
+          : await isItemWithinConfinement(req, database, acc, { fileId: String(share?.fileId || tgMeta?._id || ''), meta: tgMeta || undefined }))
+      : false;
+    if (!withinScope) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
   }
   if (share) {
     await database.collection('shares').updateOne(
@@ -3926,12 +4257,23 @@ app.post('/api/files/move', requireAuth, async (req: any, res: any) => {
 
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, sourceAccount, fileId, userId, req.isAdmin);
   if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, sourceAccount, { fileId, meta }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
 
+  let resolvedTargetAccount = sourceAccount;
   if (sourceAccountId !== targetAccountId) {
     const { account: targetAccount, accessDenied: targetDenied } = await resolveAuthorizedAccount(database, targetAccountId, userId, req.isAdmin);
     if (targetDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to target account', req.requestId);
     if (!targetAccount) return res.status(404).json({ error: 'Target account not found' });
+    resolvedTargetAccount = targetAccount;
+  }
 
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, resolvedTargetAccount, { folderId: folderCheck.folderId || 'root' }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
+  if (sourceAccountId !== targetAccountId) {
     if (req.query.async === 'true' || req.query.async === '1') {
       const job = await enqueueTransferJob(database, { sourceAccountId, fileId, targetAccountId, targetFolderId: folderCheck.folderId, userId: userId ? String(userId) : null, isAdmin: !!req.isAdmin, isMove: true });
       return res.status(202).json({ success: true, async: true, jobId: String(job._id), status: job.status });
@@ -3944,7 +4286,8 @@ app.post('/api/files/move', requireAuth, async (req: any, res: any) => {
       invalidateDriveCache(targetAccountId);
       return res.json({ success: true });
     } catch (e: any) {
-      return res.status(500).json({ error: e.message });
+      console.error('Cross-account move error:', e);
+      return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to move file across accounts', req.requestId);
     }
   }
 
@@ -4028,12 +4371,23 @@ app.post('/api/files/copy', requireAuth, async (req: any, res: any) => {
 
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, sourceAccount, fileId, userId, req.isAdmin);
   if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, sourceAccount, { fileId, meta }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
 
+  let resolvedTargetAccount = sourceAccount;
   if (sourceAccountId !== targetAccountId) {
     const { account: targetAccount, accessDenied: targetDenied } = await resolveAuthorizedAccount(database, targetAccountId, userId, req.isAdmin);
     if (targetDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to target account', req.requestId);
     if (!targetAccount) return res.status(404).json({ error: 'Target account not found' });
+    resolvedTargetAccount = targetAccount;
+  }
 
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, resolvedTargetAccount, { folderId: folderCheck.folderId || 'root' }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
+  if (sourceAccountId !== targetAccountId) {
     if (req.query.async === 'true' || req.query.async === '1') {
       const job = await enqueueTransferJob(database, { sourceAccountId, fileId, targetAccountId, targetFolderId: folderCheck.folderId, userId: userId ? String(userId) : null, isAdmin: !!req.isAdmin, isMove: false });
       return res.status(202).json({ success: true, async: true, jobId: String(job._id), status: job.status });
@@ -4046,7 +4400,8 @@ app.post('/api/files/copy', requireAuth, async (req: any, res: any) => {
       invalidateDriveCache(targetAccountId);
       return res.json({ success: true });
     } catch (e: any) {
-      return res.status(500).json({ error: e.message });
+      console.error('Cross-account copy error:', e);
+      return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to copy file across accounts', req.requestId);
     }
   }
 
@@ -4139,73 +4494,56 @@ app.post('/api/files/copy', requireAuth, async (req: any, res: any) => {
   }
 });
 
-// Short-lived in-memory resume window so legitimate Range continuations (bytes=512-)
-// after an already-counted bytes=0- download don't double-count, while blocking cold Range: bytes=1- bypasses.
-const shareResumeGrants = new Map<string, number>();
+// Short-lived, byte-budgeted in-memory resume window so legitimate Range continuations (bytes=512-)
+// after an already-counted bytes=0-511 download don't double-count, while blocking both cold
+// Range: bytes=1- bypasses and repeated replays beyond the file's total byte size.
+const shareResumeGrants = new Map<string, { expiresAt: number; bytesRemaining: number }>();
 const SHARE_RESUME_WINDOW_MS = 5 * 60 * 1000;
 
 function hasActiveShareResumeGrant(shareId: string, clientIp: string): boolean {
   const key = `${shareId}:${clientIp}`;
-  const exp = shareResumeGrants.get(key);
-  if (!exp) return false;
-  if (Date.now() > exp) {
+  const grant = shareResumeGrants.get(key);
+  if (!grant) return false;
+  if (Date.now() > grant.expiresAt || grant.bytesRemaining <= 0) {
     shareResumeGrants.delete(key);
     return false;
   }
   return true;
 }
 
-function grantShareResumeWindow(shareId: string, clientIp: string): void {
-  if (shareResumeGrants.size > 5000) {
-    const now = Date.now();
-    for (const [k, exp] of shareResumeGrants.entries()) {
-      if (now > exp) shareResumeGrants.delete(k);
-    }
+function consumeShareResumeGrant(shareId: string, clientIp: string, requestedBytes: number): boolean {
+  const key = `${shareId}:${clientIp}`;
+  const grant = shareResumeGrants.get(key);
+  if (!grant) return false;
+  if (Date.now() > grant.expiresAt || grant.bytesRemaining <= 0) {
+    shareResumeGrants.delete(key);
+    return false;
   }
-  shareResumeGrants.set(`${shareId}:${clientIp}`, Date.now() + SHARE_RESUME_WINDOW_MS);
-}
-
-const sharePinThrottle = new Map<string, { count: number; resetAt: number }>();
-const SHARE_PIN_MAX_FAILURES = 10;
-const SHARE_PIN_WINDOW_MS = 15 * 60 * 1000;
-
-function getSharePinCookieName(shareId: string): string {
-  return `cloudyte_spin_${shareId}`;
-}
-
-function getSharePinVersionTag(pin: string): string {
-  return crypto.createHash('sha256').update(String(pin)).digest('base64url').slice(0, 24);
-}
-
-function checkSharePinThrottle(shareId: string, ip: string): { allowed: boolean; retryAfterSec: number } {
-  const now = Date.now();
-  const key = `${shareId}:${ip}`;
-  const entry = sharePinThrottle.get(key);
-  if (!entry || entry.resetAt <= now) return { allowed: true, retryAfterSec: 0 };
-  if (entry.count >= SHARE_PIN_MAX_FAILURES) {
-    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  if (!Number.isFinite(requestedBytes) || requestedBytes <= 0 || requestedBytes > grant.bytesRemaining) {
+    return false;
   }
-  return { allowed: true, retryAfterSec: 0 };
+  grant.bytesRemaining -= requestedBytes;
+  if (grant.bytesRemaining <= 0) {
+    shareResumeGrants.delete(key);
+  }
+  return true;
 }
 
-function recordSharePinResult(shareId: string, ip: string, ok: boolean): void {
-  const key = `${shareId}:${ip}`;
-  if (ok) {
-    sharePinThrottle.delete(key);
+function grantShareResumeWindow(shareId: string, clientIp: string, remainingBytes: number): void {
+  if (!Number.isFinite(remainingBytes) || remainingBytes <= 0) {
+    shareResumeGrants.delete(`${shareId}:${clientIp}`);
     return;
   }
-  const now = Date.now();
-  const entry = sharePinThrottle.get(key);
-  if (!entry || entry.resetAt <= now) {
-    sharePinThrottle.set(key, { count: 1, resetAt: now + SHARE_PIN_WINDOW_MS });
-  } else {
-    entry.count += 1;
-  }
-  if (sharePinThrottle.size > 5000) {
-    for (const [k, v] of sharePinThrottle.entries()) {
-      if (v.resetAt <= now) sharePinThrottle.delete(k);
+  if (shareResumeGrants.size > 5000) {
+    const now = Date.now();
+    for (const [k, grant] of shareResumeGrants.entries()) {
+      if (now > grant.expiresAt || grant.bytesRemaining <= 0) shareResumeGrants.delete(k);
     }
   }
+  shareResumeGrants.set(`${shareId}:${clientIp}`, {
+    expiresAt: Date.now() + SHARE_RESUME_WINDOW_MS,
+    bytesRemaining: remainingBytes,
+  });
 }
 
 // ─── 7-Point Public Share Validation Helper ──────────────────────────────────
@@ -4250,8 +4588,9 @@ async function validatePublicShareState(
   }
 
   // Optional PIN check if share has a PIN configured (signed HttpOnly cookie or X-Share-Pin header; never query string)
-  if (share.pin) {
-    const pinTag = getSharePinVersionTag(String(share.pin));
+  const storedPin = share.pinHash || share.pin;
+  if (storedPin) {
+    const pinTag = getSharePinVersionTag(share);
     const unlockCookie = getCookieValue(req, getSharePinCookieName(shareId));
     const hasValidCookie = verifySignedScopedToken(unlockCookie, 'share_pin', shareId, pinTag);
     if (!hasValidCookie) {
@@ -4260,7 +4599,7 @@ async function validatePublicShareState(
         return { ok: false, status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN, message: 'Valid share PIN required', isJsonError: true, pinRequired: true };
       }
       const clientIp = getClientIp(req);
-      const throttle = checkSharePinThrottle(shareId, clientIp);
+      const throttle = await checkSharePinThrottle(shareId, clientIp, database);
       if (!throttle.allowed) {
         return {
           ok: false,
@@ -4271,8 +4610,8 @@ async function validatePublicShareState(
           retryAfterSec: throttle.retryAfterSec,
         };
       }
-      const matched = timingSafeEqualStrings(suppliedPin, String(share.pin));
-      recordSharePinResult(shareId, clientIp, matched);
+      const matched = await verifySharePin(suppliedPin, share);
+      await recordSharePinResult(shareId, clientIp, matched, database);
       if (!matched) {
         return { ok: false, status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN, message: 'Valid share PIN required', isJsonError: true, pinRequired: true };
       }
@@ -4332,11 +4671,12 @@ async function claimPublicShareDownloadCount(
   shareId: string,
   clientIp: string,
   parsedRange?: ReturnType<typeof parseHttpByteRange>,
-  isHead = false
+  isHead = false,
+  totalSize = 0
 ): Promise<boolean> {
   if (isHead || !share) return true;
   const isOffsetContinuation = parsedRange && parsedRange.kind === 'range' && parsedRange.start > 0;
-  if (isOffsetContinuation && hasActiveShareResumeGrant(shareId, clientIp)) {
+  if (isOffsetContinuation && consumeShareResumeGrant(shareId, clientIp, parsedRange.length)) {
     return true;
   }
   const maxDl = share.maxDownloads ? Number(share.maxDownloads) : 0;
@@ -4349,8 +4689,8 @@ async function claimPublicShareDownloadCount(
   );
   const updated = updateRes && typeof updateRes === 'object' && 'value' in updateRes ? updateRes.value : updateRes;
   if (!updated) return false;
-  if (!parsedRange || parsedRange.kind === 'none' || (parsedRange.kind === 'range' && parsedRange.start === 0)) {
-    grantShareResumeWindow(shareId, clientIp);
+  if (parsedRange && parsedRange.kind === 'range' && parsedRange.start === 0 && totalSize > 0) {
+    grantShareResumeWindow(shareId, clientIp, Math.max(0, totalSize - parsedRange.length));
   }
   return true;
 }
@@ -4387,26 +4727,8 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
     res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
 
     // Atomically charge downloadCount unless this is an active continuation of an already-counted download
-    const claimPublicDownload = async (parsedRange: ReturnType<typeof parseHttpByteRange>): Promise<boolean> => {
-      if (isHead || !share) return true;
-      const isOffsetContinuation = parsedRange.kind === 'range' && parsedRange.start > 0;
-      if (isOffsetContinuation && hasActiveShareResumeGrant(shareId, clientIp)) {
-        return true;
-      }
-      const maxDl = share.maxDownloads ? Number(share.maxDownloads) : 0;
-      const filter: any = { _id: share._id, revoked: { $ne: true }, active: { $ne: false } };
-      if (maxDl > 0) filter.downloadCount = { $lt: maxDl };
-      const updateRes = await database.collection('shares').findOneAndUpdate(
-        filter,
-        { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } },
-        { returnDocument: 'after' }
-      );
-      const updated = updateRes && typeof updateRes === 'object' && 'value' in updateRes ? updateRes.value : updateRes;
-      if (!updated) return false;
-      if (parsedRange.kind === 'none' || (parsedRange.kind === 'range' && parsedRange.start === 0)) {
-        grantShareResumeWindow(shareId, clientIp);
-      }
-      return true;
+    const claimPublicDownload = async (parsedRange: ReturnType<typeof parseHttpByteRange>, totalSize: number): Promise<boolean> => {
+      return claimPublicShareDownloadCount(database, share, shareId, clientIp, parsedRange, isHead, totalSize);
     };
 
     // Check TG Drive files first
@@ -4435,7 +4757,7 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
         if (tgSize > 0) res.setHeader('Content-Length', String(tgSize));
         return res.status(200).end();
       }
-      if (!(await claimPublicDownload(parsedRange))) {
+      if (!(await claimPublicDownload(parsedRange, tgSize))) {
         return res.status(410).send('Share download limit reached');
       }
       recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(tgMeta._id), ip: clientIp });
@@ -4480,7 +4802,7 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
         if (totalSize > 0) res.setHeader('Content-Length', String(totalSize));
         return res.status(200).end();
       }
-      if (!(await claimPublicDownload(parsedRange))) {
+      if (!(await claimPublicDownload(parsedRange, totalSize))) {
         return res.status(410).send('Share download limit reached');
       }
       recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(share.fileId), ip: clientIp });
@@ -4535,7 +4857,7 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
       if (totalSize > 0) res.setHeader('Content-Length', String(totalSize));
       return res.status(200).end();
     }
-    if (!(await claimPublicDownload(parsedRange))) {
+    if (!(await claimPublicDownload(parsedRange, totalSize))) {
       return res.status(410).send('Share download limit reached');
     }
     recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(share.fileId), ip: clientIp });
@@ -4885,12 +5207,13 @@ app.post('/s/:shareId/unlock', express.urlencoded({ extended: false, limit: '8kb
         ? apiError(res, 410, STANDARD_ERROR_CODES.NOT_FOUND, 'Share link has expired', req.requestId)
         : res.status(410).send('Share link has expired');
     }
-    if (!share.pin) {
+    const storedPin = share.pinHash || share.pin;
+    if (!storedPin) {
       return wantsJson ? res.json({ success: true }) : res.redirect(303, `/s/${encodeURIComponent(shareId)}`);
     }
 
     const clientIp = getClientIp(req);
-    const throttle = checkSharePinThrottle(shareId, clientIp);
+    const throttle = await checkSharePinThrottle(shareId, clientIp, database);
     if (!throttle.allowed) {
       res.setHeader('Retry-After', String(throttle.retryAfterSec));
       return wantsJson
@@ -4901,8 +5224,8 @@ app.post('/s/:shareId/unlock', express.urlencoded({ extended: false, limit: '8kb
     const suppliedPin = typeof req.body?.pin === 'string'
       ? req.body.pin.trim()
       : (typeof req.headers?.['x-share-pin'] === 'string' ? req.headers['x-share-pin'].trim() : '');
-    const matched = Boolean(suppliedPin) && timingSafeEqualStrings(suppliedPin, String(share.pin));
-    recordSharePinResult(shareId, clientIp, matched);
+    const matched = Boolean(suppliedPin) && (await verifySharePin(suppliedPin, share));
+    await recordSharePinResult(shareId, clientIp, matched, database);
     if (!matched) {
       recordAuditEvent('public_share_denied', { shareId, reason: 'Invalid share PIN', status: 403, ip: clientIp });
       return wantsJson
@@ -4910,7 +5233,7 @@ app.post('/s/:shareId/unlock', express.urlencoded({ extended: false, limit: '8kb
         : res.status(403).type('html').send(buildSharePinFormPage(shareId, 'Incorrect PIN. Please try again.'));
     }
 
-    const pinTag = getSharePinVersionTag(String(share.pin));
+    const pinTag = getSharePinVersionTag(share);
     const unlockTtlSec = 3600;
     const signedToken = createSignedScopedToken('share_pin', shareId, pinTag, unlockTtlSec);
     setHttpOnlyCookie(req, res, getSharePinCookieName(shareId), signedToken, unlockTtlSec, '/');
@@ -5176,20 +5499,23 @@ function buildFolderSharePage(
 }
 
 
-app.get('/api/auth/drive-link', requireAuth, async (req: any, res: any) => {
+app.get('/api/auth/drive-link', requireAuth, requireInteractiveOrDriveManage, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const userId = req.isAdmin && !req.userId ? 'admin' : String(req.userId || '');
   if (!userId) return res.status(401).json({ error: 'Authenticated user missing' });
-  const state = await createOAuthState(database, userId, 'google');
+  const nonceHash = issueOAuthBrowserNonce(req, res);
+  const state = await createOAuthState(database, userId, 'google', nonceHash);
   const url = oauth2Client.generateAuthUrl({ access_type: 'offline', scope: ['https://www.googleapis.com/auth/drive', 'https://www.googleapis.com/auth/userinfo.email', 'https://www.googleapis.com/auth/userinfo.profile'], state, prompt: 'consent' });
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ url });
 });
 
-app.get('/auth/link', requireAuth, async (req: any, res: any) => {
+app.get('/auth/link', requireAuth, requireInteractiveOrDriveManage, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const userId = req.isAdmin && !req.userId ? 'admin' : String(req.userId || '');
   if (!userId) return res.status(401).json({ error: 'Authenticated user missing' });
-  const state = await createOAuthState(database, userId, 'google');
+  const nonceHash = issueOAuthBrowserNonce(req, res);
+  const state = await createOAuthState(database, userId, 'google', nonceHash);
   const url = oauth2Client.generateAuthUrl({ access_type: 'offline', scope: ['https://www.googleapis.com/auth/drive', 'https://www.googleapis.com/auth/userinfo.email', 'https://www.googleapis.com/auth/userinfo.profile'], state, prompt: 'consent' });
   res.redirect(url);
 });
@@ -5204,6 +5530,9 @@ app.get('/auth/google/callback', async (req, res) => {
     const oauthState = await consumeOAuthState(database, state, 'google');
     const userId = oauthState?.userId ? String(oauthState.userId) : null;
     if (!userId) return res.status(401).send('OAuth session expired or invalid. Please try again.');
+    if (!verifyAndClearOAuthBrowserNonce(req, res, oauthState?.nonceHash)) {
+      return res.status(403).send('OAuth browser session mismatch. Please start account linking again.');
+    }
     if (userId !== 'admin') {
       const user = await database.collection('users').findOne({ _id: userId });
       if (!user || user.isActive === false) return res.status(401).send('OAuth user inactive or missing.');
@@ -5224,12 +5553,14 @@ app.get('/auth/google/callback', async (req, res) => {
   } catch { res.status(500).send('Authentication failed'); }
 });
 
-app.get('/api/auth/onedrive-link', requireAuth, async (req: any, res: any) => {
+app.get('/api/auth/onedrive-link', requireAuth, requireInteractiveOrDriveManage, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const userId = req.isAdmin && !req.userId ? 'admin' : String(req.userId || '');
   if (!userId) return res.status(401).json({ error: 'Authenticated user missing' });
-  const state = await createOAuthState(database, userId, 'microsoft');
+  const nonceHash = issueOAuthBrowserNonce(req, res);
+  const state = await createOAuthState(database, userId, 'microsoft', nonceHash);
   const url = `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=${MICROSOFT_CLIENT_ID}&response_type=code&redirect_uri=${encodeURIComponent(MICROSOFT_REDIRECT_URI)}&response_mode=query&scope=${encodeURIComponent('files.readwrite.all User.Read offline_access')}&state=${encodeURIComponent(state)}&prompt=select_account`;
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ url });
 });
 app.get('/auth/microsoft/callback', async (req, res) => {
@@ -5242,6 +5573,9 @@ app.get('/auth/microsoft/callback', async (req, res) => {
     const oauthState = await consumeOAuthState(database, state, 'microsoft');
     const userId = oauthState?.userId ? String(oauthState.userId) : null;
     if (!userId) return res.status(401).send('OAuth session expired or invalid. Please try again.');
+    if (!verifyAndClearOAuthBrowserNonce(req, res, oauthState?.nonceHash)) {
+      return res.status(403).send('OAuth browser session mismatch. Please start account linking again.');
+    }
     if (userId !== 'admin') {
       const user = await database.collection('users').findOne({ _id: userId });
       if (!user || user.isActive === false) return res.status(401).send('OAuth user inactive or missing.');
@@ -5283,12 +5617,31 @@ app.post('/api/backups/batch', requireAuth, async (req: any, res: any) => {
   if (tgtDenied) return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to target account', req.requestId);
   if (!tgtAcc) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Target account not found', req.requestId);
 
+  const targetFolderCheck = validateSafeFolderId(targetFolderId);
+  if (!targetFolderCheck.ok) {
+    return apiError(res, targetFolderCheck.error.status, targetFolderCheck.error.code, targetFolderCheck.error.message, req.requestId);
+  }
+  const cleanFileIds = fileIds.map(String);
+  if (cleanFileIds.some((fid) => !isSafeProviderItemId(fid))) {
+    return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid file identifier in fileIds', req.requestId);
+  }
+  if (req.tokenConfinement?.rootFolderId) {
+    if (!(await isItemWithinConfinement(req, database, tgtAcc, { folderId: targetFolderCheck.folderId || 'root' }))) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
+    for (const fid of cleanFileIds) {
+      if (!(await isItemWithinConfinement(req, database, srcAcc, { fileId: fid }))) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
+    }
+  }
+
   try {
     const job = await enqueueTransferJob(database, {
       sourceAccountId: String(sourceAccountId),
       targetAccountId: String(targetAccountId),
-      targetFolderId: String(targetFolderId || 'root'),
-      fileIds: fileIds.map(String),
+      targetFolderId: String(targetFolderCheck.folderId || 'root'),
+      fileIds: cleanFileIds,
       conflictStrategy: (['rename', 'skip', 'overwrite', 'error'].includes(conflictStrategy) ? conflictStrategy : 'rename') as ConflictStrategy,
       userId: req.userId,
       isAdmin: req.isAdmin,
@@ -5314,6 +5667,15 @@ app.post('/api/backups/:jobId/verify', requireAuth, async (req: any, res: any) =
   if (!manifest) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Backup manifest not found', req.requestId);
   if (!req.isAdmin && String(manifest.userId || '') !== String(req.userId || '')) {
     return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to this backup manifest', req.requestId);
+  }
+  if (req.tokenConfinement?.accountId) {
+    const confinedAcc = String(req.tokenConfinement.accountId);
+    if (
+      String(manifest.targetAccountId || '') !== confinedAcc ||
+      (manifest.sourceAccountId && String(manifest.sourceAccountId) !== confinedAcc)
+    ) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+    }
   }
   const { account: targetAccount } = await resolveAuthorizedAccount(database, String(manifest.targetAccountId), req.userId, req.isAdmin);
   if (!targetAccount) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Target account not found', req.requestId);
@@ -5366,7 +5728,24 @@ app.post('/api/backups/:jobId/restore', requireAuth, async (req: any, res: any) 
     return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to this backup manifest', req.requestId);
   }
   const restoreTargetAccountId = String(req.body?.targetAccountId || manifest.sourceAccountId);
-  const restoreTargetFolderId = String(req.body?.targetFolderId || 'root');
+  const restoreFolderCheck = validateSafeFolderId(req.body?.targetFolderId);
+  if (!restoreFolderCheck.ok) {
+    return apiError(res, restoreFolderCheck.error.status, restoreFolderCheck.error.code, restoreFolderCheck.error.message, req.requestId);
+  }
+  const restoreTargetFolderId = String(restoreFolderCheck.folderId || 'root');
+  if (req.tokenConfinement?.accountId) {
+    const confinedAcc = String(req.tokenConfinement.accountId);
+    if (String(manifest.targetAccountId || '') !== confinedAcc || restoreTargetAccountId !== confinedAcc) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+    }
+  }
+  const { account: restoreTargetAccount, accessDenied: restoreTargetDenied } = await resolveAuthorizedAccount(database, restoreTargetAccountId, req.userId, req.isAdmin);
+  if (restoreTargetDenied) return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to target account', req.requestId);
+  if (!restoreTargetAccount) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Target account not found', req.requestId);
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, restoreTargetAccount, { folderId: restoreTargetFolderId }))) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
   // Never overwrite existing files silently during restore: default to 'rename' (conflict copies)
   const conflictStrategy: ConflictStrategy = (['rename', 'skip', 'error', 'overwrite'].includes(req.body?.conflictStrategy)
     ? req.body.conflictStrategy
@@ -5431,7 +5810,7 @@ app.get('/api/accounts/:accountId/manifest', requireAuth, async (req: any, res: 
   if (req.tokenConfinement?.rootFolderId) {
     if (!cleanFolderId) {
       cleanFolderId = String(req.tokenConfinement.rootFolderId);
-    } else if (!isFolderWithinConfinement(req, cleanFolderId)) {
+    } else if (!(await isItemWithinConfinement(req, database, account, { folderId: cleanFolderId }))) {
       return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
     }
   }
@@ -5444,7 +5823,9 @@ app.get('/api/accounts/:accountId/manifest', requireAuth, async (req: any, res: 
     res.setHeader('Cache-Control', 'no-store');
     return res.json(manifest);
   } catch (err: any) {
-    return apiError(res, err?.status || 500, err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to build drive manifest', req.requestId);
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error('Drive manifest error:', err);
+    return apiError(res, status, err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, status >= 500 ? 'Failed to build drive manifest' : (err?.message || 'Failed to build drive manifest'), req.requestId);
   }
 });
 
@@ -5487,6 +5868,16 @@ app.post('/api/transfers/drive', requireAuth, async (req: any, res: any) => {
   const { account: targetAccount, accessDenied: targetDenied } = await resolveAuthorizedAccount(database, cleanTargetId, req.userId, !!req.isAdmin);
   if (targetDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to target account', req.requestId);
   if (!targetAccount) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Target account not found', req.requestId);
+
+  if (
+    req.tokenConfinement?.rootFolderId &&
+    (
+      !(await isItemWithinConfinement(req, database, sourceAccount, { folderId: srcFolderCheck.folderId || 'root' })) ||
+      !(await isItemWithinConfinement(req, database, targetAccount, { folderId: dstFolderCheck.folderId || 'root' }))
+    )
+  ) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
 
   const conflictStrategy: ConflictStrategy =
     rawConflict === 'skip' || rawConflict === 'rename' || rawConflict === 'overwrite'
@@ -5532,7 +5923,9 @@ app.post('/api/transfers/drive', requireAuth, async (req: any, res: any) => {
       job: publicJob(job),
     });
   } catch (err: any) {
-    return apiError(res, err?.status || 500, err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to enqueue drive transfer', req.requestId);
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error('Drive transfer enqueue error:', err);
+    return apiError(res, status, err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, status >= 500 ? 'Failed to enqueue drive transfer' : (err?.message || 'Failed to enqueue drive transfer'), req.requestId);
   }
 });
 
@@ -5569,6 +5962,17 @@ app.get('/api/jobs/health', requireAuth, requireInteractiveSession, async (req: 
   });
 });
 
+function isJobWithinTokenConfinement(req: any, job: any): boolean {
+  const confinedAcc = req?.tokenConfinement?.accountId ? String(req.tokenConfinement.accountId) : '';
+  if (!confinedAcc) return true;
+  const payload = job?.payload || {};
+  const referencedAccounts = [payload.accountId, payload.sourceAccountId, payload.targetAccountId]
+    .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+    .map((v) => String(v).trim());
+  if (referencedAccounts.length === 0) return false;
+  return referencedAccounts.every((id) => id === confinedAcc);
+}
+
 app.get('/api/jobs', requireAuth, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const query: any = {};
@@ -5580,7 +5984,10 @@ app.get('/api/jobs', requireAuth, async (req: any, res: any) => {
     query.type = req.query.type.trim();
   }
   const jobs = await database.collection('jobs').find(query).sort({ createdAt: -1 }).limit(50).toArray();
-  res.json(jobs.map(publicJob));
+  const visibleJobs = req.tokenConfinement?.accountId
+    ? jobs.filter((job: any) => isJobWithinTokenConfinement(req, job))
+    : jobs;
+  res.json(visibleJobs.map(publicJob));
 });
 
 app.get('/api/jobs/:jobId', requireAuth, async (req: any, res: any) => {
@@ -5589,6 +5996,9 @@ app.get('/api/jobs/:jobId', requireAuth, async (req: any, res: any) => {
   if (!req.isAdmin && req.userId) query['payload.userId'] = String(req.userId);
   const job = await database.collection('jobs').findOne(query);
   if (!job) return apiError(res, 404, 'JOB_NOT_FOUND', 'Job not found', req.requestId);
+  if (!isJobWithinTokenConfinement(req, job)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+  }
   res.json(publicJob(job));
 });
 
@@ -5598,6 +6008,9 @@ app.post('/api/jobs/:jobId/cancel', requireAuth, async (req: any, res: any) => {
   if (!req.isAdmin && req.userId) query['payload.userId'] = String(req.userId);
   const existing = await database.collection('jobs').findOne(query);
   if (!existing) return apiError(res, 404, 'JOB_NOT_FOUND', 'Job not found', req.requestId);
+  if (!isJobWithinTokenConfinement(req, existing)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+  }
   if (existing.status === 'completed') {
     return apiError(res, 409, STANDARD_ERROR_CODES.CONFLICT, 'Completed job cannot be cancelled', req.requestId);
   }
@@ -5628,6 +6041,9 @@ app.get('/api/jobs/:jobId/stream', requireAuth, async (req: any, res: any) => {
   if (!req.isAdmin && req.userId) query['payload.userId'] = String(req.userId);
   const initialJob = await database.collection('jobs').findOne(query);
   if (!initialJob) return apiError(res, 404, 'JOB_NOT_FOUND', 'Job not found', req.requestId);
+  if (!isJobWithinTokenConfinement(req, initialJob)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+  }
 
   const streamKey = String(req.userId || getClientIp(req) || 'anon');
   const currentStreams = activeJobStreamsByUser.get(streamKey) || 0;
@@ -5710,6 +6126,12 @@ app.get('/api/jobs/:jobId/stream', requireAuth, async (req: any, res: any) => {
 
 app.post('/api/jobs/:jobId/retry', requireAuth, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
+  const existingQuery: any = { _id: req.params.jobId };
+  if (!req.isAdmin && req.userId) existingQuery['payload.userId'] = String(req.userId);
+  const existingJob = await database.collection('jobs').findOne(existingQuery);
+  if (existingJob && !isJobWithinTokenConfinement(req, existingJob)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Token is confined to a different storage account', req.requestId);
+  }
   const query: any = { _id: req.params.jobId, status: { $in: ['failed', 'cancelled'] } };
   if (!req.isAdmin && req.userId) query['payload.userId'] = String(req.userId);
   const result = await database.collection('jobs').findOneAndUpdate(
@@ -5920,6 +6342,7 @@ export {
   runEncryptionMigration,
   setTestDependencies,
   resetLoginAttemptsForTest,
+  resetSharePinThrottleForTest,
   normaliseTgFile,
   sweepUploadSessions,
   sweepExpiredTrash,

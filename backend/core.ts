@@ -5,7 +5,10 @@ import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
 import stream from 'stream';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 import axios from 'axios';
 import express from 'express';
@@ -666,6 +669,7 @@ async function connectToMongo(maxRetries = 3) {
     try { await db.collection('tg_files').createIndex({ accountId: 1, trashed: 1, trashedAt: -1 }); } catch { /* ignore */ }
     try { await db.collection('oauth_states').createIndex({ stateHash: 1, provider: 1 }, { unique: true }); } catch { /* ignore */ }
     try { await db.collection('oauth_states').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch { /* ignore */ }
+    try { await db.collection('rate_limits').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch { /* ignore */ }
     try { await db.collection('accounts').createIndex({ userId: 1 }); } catch { /* ignore */ }
     try { await db.collection('accounts').createIndex({ email: 1 }); } catch { /* ignore */ }
     try { await db.collection('users').createIndex({ username: 1 }, { unique: true, sparse: true }); } catch { /* ignore */ }
@@ -1025,6 +1029,84 @@ export function getCookieValue(req: any, name: string): string | null {
   return null;
 }
 
+function isLoopbackHostname(rawHost: string): boolean {
+  const host = String(rawHost || '').trim().toLowerCase();
+  if (!host) return false;
+  if (host.startsWith('[')) {
+    const endIdx = host.indexOf(']');
+    const bracketHost = endIdx > 0 ? host.slice(1, endIdx) : host;
+    return bracketHost === '::1';
+  }
+  const colonIdx = host.indexOf(':');
+  const hostname = colonIdx >= 0 ? host.slice(0, colonIdx) : host;
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+}
+
+function getConfiguredAllowedHosts(): Set<string> {
+  const allowed = new Set<string>();
+  const rawHosts = String(process.env.ALLOWED_HOSTS || '').trim();
+  if (rawHosts) {
+    for (const part of rawHosts.split(',')) {
+      const h = part.trim().toLowerCase();
+      if (h) allowed.add(h);
+    }
+  }
+  const rawOrigins = String(process.env.ALLOWED_ORIGINS || '').trim();
+  if (rawOrigins) {
+    for (const part of rawOrigins.split(',')) {
+      const o = part.trim();
+      if (!o) continue;
+      try {
+        const parsed = new URL(o);
+        allowed.add(parsed.host.toLowerCase());
+        allowed.add(parsed.hostname.toLowerCase());
+      } catch { /* ignore invalid origin */ }
+    }
+  }
+  return allowed;
+}
+
+export function resolvePublicBaseUrl(req: any): string {
+  const envUrl = String(process.env.APP_URL || '').trim().replace(/\/$/, '');
+  if (envUrl) {
+    try {
+      const parsed = new URL(envUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch { /* fall through to validated request host */ }
+  }
+  const trustProxy = Boolean(req?.app?.get?.('trust proxy'));
+  const rawProto = trustProxy && typeof req?.headers?.['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+    : String(req?.protocol || 'http').toLowerCase();
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  const xfHost = trustProxy && typeof req?.headers?.['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const headerHost = typeof req?.get === 'function'
+    ? String(req.get('host') || '').trim()
+    : String(req?.headers?.host || '').trim();
+  const rawHost = xfHost || headerHost;
+  if (!rawHost || !/^[A-Za-z0-9.\-\[\]:]{1,253}$/.test(rawHost)) {
+    return '';
+  }
+  try {
+    const parsed = new URL(`${proto}://${rawHost}`);
+    const allowedHosts = getConfiguredAllowedHosts();
+    const isAllowed =
+      isLoopbackHostname(parsed.host) ||
+      allowedHosts.has(parsed.host.toLowerCase()) ||
+      allowedHosts.has(parsed.hostname.toLowerCase());
+    if (!isAllowed) {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
 export function setHttpOnlyCookie(
   req: any,
   res: any,
@@ -1033,12 +1115,20 @@ export function setHttpOnlyCookie(
   maxAgeSec: number,
   pathAttr = '/'
 ) {
-  const isSecure = Boolean(
+  const trustProxy = Boolean(req?.app?.get?.('trust proxy'));
+  const xfProto = trustProxy
+    ? String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
+    : '';
+  const rawHost = typeof req?.get === 'function'
+    ? String(req.get('host') || '').trim()
+    : String(req?.headers?.host || '').trim();
+  const isHttps = Boolean(
     req?.secure ||
-    String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ||
-    isProduction ||
+    req?.protocol === 'https' ||
+    xfProto === 'https' ||
     String(process.env.APP_URL || '').startsWith('https://')
   );
+  const isSecure = isHttps || (isProduction && !isLoopbackHostname(rawHost));
   const attrs = [
     `${name}=${encodeURIComponent(value)}`,
     `Path=${pathAttr}`,
@@ -1051,6 +1141,166 @@ export function setHttpOnlyCookie(
     attrs.push('SameSite=Lax');
   }
   res.append('Set-Cookie', attrs.join('; '));
+}
+
+// ─── Shared Async Share-PIN Hashing & Dual-Scope Throttling ──────────────────
+const SHARE_PIN_MAX_FAILURES_PER_IP = 10;
+const SHARE_PIN_MAX_FAILURES_GLOBAL = 30;
+const SHARE_PIN_LOCK_MS = 15 * 60 * 1000;
+const sharePinThrottleCache = new Map<string, { count: number; lockedUntil: number | null; lastAt: number }>();
+
+export async function hashSharePin(pin: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(pin, salt, 32)) as Buffer;
+  return `scrypt:${salt}:${derived.toString('hex')}`;
+}
+
+export async function verifySharePin(pin: string, share: any): Promise<boolean> {
+  if (!pin || typeof pin !== 'string') return false;
+  if (typeof share?.pinHash === 'string' && share.pinHash) {
+    const raw = share.pinHash.trim();
+    let salt = '';
+    let expectedHex = '';
+    if (raw.startsWith('scrypt:')) {
+      const parts = raw.split(':');
+      if (parts.length === 3) {
+        salt = parts[1];
+        expectedHex = parts[2];
+      }
+    } else {
+      const parts = raw.split(':');
+      if (parts.length === 2) {
+        salt = parts[0];
+        expectedHex = parts[1];
+      }
+    }
+    if (/^[0-9a-f]{32}$/i.test(salt) && /^[0-9a-f]{64}$/i.test(expectedHex)) {
+      const derivedHex = ((await scryptAsync(pin, salt, 32)) as Buffer).toString('hex');
+      const a = Buffer.from(derivedHex, 'hex');
+      const b = Buffer.from(expectedHex, 'hex');
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    }
+  }
+  // Legacy plaintext PIN fallback for shares created prior to pinHash migration
+  if (typeof share?.pin === 'string' && share.pin) {
+    return timingSafeEqualStrings(pin, share.pin);
+  }
+  return false;
+}
+
+export function getSharePinVersionTag(share: any): string {
+  const raw = String(share?.pinHash || share?.pin || '');
+  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
+}
+
+export function getSharePinCookieName(shareId: string): string {
+  return `cloudyte_spin_${String(shareId || '').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+}
+
+export function resetSharePinThrottleForTest() {
+  sharePinThrottleCache.clear();
+}
+
+export async function checkSharePinThrottle(
+  shareId: string,
+  ip: string,
+  database?: any
+): Promise<{ allowed: boolean; retryAfterSec: number; scope?: 'ip' | 'global' }> {
+  const now = Date.now();
+  const keys: Array<{ key: string; scope: 'ip' | 'global' }> = [
+    { key: `sharepin:ip:${shareId}:${ip}`, scope: 'ip' },
+    { key: `sharepin:global:${shareId}`, scope: 'global' },
+  ];
+  const activeDb = database || db;
+  for (const { key, scope } of keys) {
+    const cached = sharePinThrottleCache.get(key);
+    if (cached) {
+      if (cached.lockedUntil && cached.lockedUntil > now) {
+        return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((cached.lockedUntil - now) / 1000)), scope };
+      }
+      if (now - cached.lastAt > SHARE_PIN_LOCK_MS) {
+        sharePinThrottleCache.delete(key);
+      }
+    }
+    if (activeDb && typeof activeDb.collection === 'function') {
+      try {
+        const doc = await activeDb.collection('rate_limits').findOne({ _id: key });
+        if (doc) {
+          const lockedUntilMs = doc.lockedUntil ? new Date(doc.lockedUntil).getTime() : null;
+          const lastAtMs = doc.lastAt ? new Date(doc.lastAt).getTime() : 0;
+          if (lockedUntilMs && lockedUntilMs > now) {
+            sharePinThrottleCache.set(key, { count: Number(doc.count || 0), lockedUntil: lockedUntilMs, lastAt: lastAtMs || now });
+            return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((lockedUntilMs - now) / 1000)), scope };
+          }
+          if (lastAtMs && now - lastAtMs <= SHARE_PIN_LOCK_MS) {
+            sharePinThrottleCache.set(key, { count: Number(doc.count || 0), lockedUntil: null, lastAt: lastAtMs });
+          }
+        }
+      } catch { /* fall back to in-memory cache */ }
+    }
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export async function recordSharePinResult(
+  shareId: string,
+  ip: string,
+  ok: boolean,
+  database?: any
+): Promise<void> {
+  const ipKey = `sharepin:ip:${shareId}:${ip}`;
+  const globalKey = `sharepin:global:${shareId}`;
+  const activeDb = database || db;
+
+  if (ok) {
+    sharePinThrottleCache.delete(ipKey);
+    if (activeDb && typeof activeDb.collection === 'function') {
+      try { await activeDb.collection('rate_limits').deleteOne({ _id: ipKey }); } catch { /* ignore */ }
+    }
+    return;
+  }
+
+  const now = Date.now();
+  const updates: Array<{ key: string; maxFailures: number }> = [
+    { key: ipKey, maxFailures: SHARE_PIN_MAX_FAILURES_PER_IP },
+    { key: globalKey, maxFailures: SHARE_PIN_MAX_FAILURES_GLOBAL },
+  ];
+
+  for (const { key, maxFailures } of updates) {
+    let prev = sharePinThrottleCache.get(key);
+    if (!prev && activeDb && typeof activeDb.collection === 'function') {
+      try {
+        const doc = await activeDb.collection('rate_limits').findOne({ _id: key });
+        if (doc) {
+          prev = {
+            count: Number(doc.count || 0),
+            lockedUntil: doc.lockedUntil ? new Date(doc.lockedUntil).getTime() : null,
+            lastAt: doc.lastAt ? new Date(doc.lastAt).getTime() : 0,
+          };
+        }
+      } catch { /* ignore */ }
+    }
+    const expired = !prev || (now - prev.lastAt > SHARE_PIN_LOCK_MS);
+    const count = expired ? 1 : prev.count + 1;
+    const lockedUntil = count >= maxFailures ? now + SHARE_PIN_LOCK_MS : null;
+    sharePinThrottleCache.set(key, { count, lastAt: now, lockedUntil });
+    if (activeDb && typeof activeDb.collection === 'function') {
+      try {
+        await activeDb.collection('rate_limits').updateOne(
+          { _id: key },
+          {
+            $set: {
+              count,
+              lastAt: new Date(now),
+              lockedUntil: lockedUntil ? new Date(lockedUntil) : null,
+              expiresAt: new Date((lockedUntil || now) + SHARE_PIN_LOCK_MS),
+            },
+          },
+          { upsert: true }
+        );
+      } catch { /* ignore persistence failure */ }
+    }
+  }
 }
 
 export function createSignedScopedToken(scope: string, subject: string, versionTag: string, ttlSec: number): string {
@@ -1098,11 +1348,35 @@ export function originGuardMiddleware(req: any, res: any, next: any) {
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
 
   const origin = typeof req.headers?.origin === 'string' ? req.headers.origin.trim().replace(/\/$/, '') : '';
+  let refererOrigin = '';
+  if (!origin && typeof req.headers?.referer === 'string' && req.headers.referer.trim()) {
+    try {
+      const refUrl = new URL(req.headers.referer.trim());
+      if (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') {
+        refererOrigin = refUrl.origin;
+      }
+    } catch { /* ignore malformed referer */ }
+  }
+  const effectiveOrigin = origin || refererOrigin;
+  const secFetchSite = typeof req.headers?.['sec-fetch-site'] === 'string'
+    ? req.headers['sec-fetch-site'].trim().toLowerCase()
+    : '';
+  const hasCustomHeader = Boolean(String(req.headers?.['x-requested-with'] || '').trim());
   const allowedEnv = (process.env.ALLOWED_ORIGINS || '').trim();
-  const hasCookieAuth = Boolean(parseSessionCookie(req)) && !req.headers?.authorization;
+  const rawCookieHeader = typeof req.headers?.cookie === 'string' ? req.headers.cookie : '';
+  const hasSessionCookie = Boolean(parseSessionCookie(req));
+  const hasTempDropCookie = /(?:^|;\s*)cloudyte_td_(?:own|pin)_[A-Za-z0-9_-]+=/.test(rawCookieHeader);
+  const isPublicShareUnlock = /^\/s\/[^/]+\/unlock\/?$/.test(String(req.path || ''));
+  // Only treat Authorization as header auth when it carries an actual Bearer/Basic credential
+  const hasValidHeaderAuth = /^(Bearer|Basic)\s+\S+/i.test(String(req.headers?.authorization || '').trim());
+  const hasCookieAuth = ((hasSessionCookie && !isPublicShareUnlock) || hasTempDropCookie) && !hasValidHeaderAuth;
+
+  if (origin === 'null' && (hasCookieAuth || allowedEnv)) {
+    recordAuditEvent('origin_rejected', { origin, path: req.path, method, ip: getClientIp(req) });
+    return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Null origin request denied', req.requestId, false);
+  }
 
   if (allowedEnv) {
-    if (!origin) return next();
     const allowedSet = new Set(
       allowedEnv
         .split(',')
@@ -1110,27 +1384,52 @@ export function originGuardMiddleware(req: any, res: any, next: any) {
         .filter(Boolean)
     );
     if (baseUrl) allowedSet.add(baseUrl.replace(/\/$/, ''));
-    if (!allowedSet.has(origin)) {
-      recordAuditEvent('origin_rejected', { origin, path: req.path, method, ip: getClientIp(req) });
+    if (hasCookieAuth && secFetchSite === 'cross-site' && (!effectiveOrigin || !allowedSet.has(effectiveOrigin))) {
+      recordAuditEvent('origin_rejected', { origin: effectiveOrigin || 'cross-site', path: req.path, method, ip: getClientIp(req) });
+      return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin cookie request denied by ALLOWED_ORIGINS policy', req.requestId, false);
+    }
+    if (!effectiveOrigin) {
+      if (hasCookieAuth && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && !hasCustomHeader) {
+        recordAuditEvent('origin_rejected', { origin: 'missing', path: req.path, method, ip: getClientIp(req) });
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Missing origin header on cookie-authenticated request', req.requestId, false);
+      }
+      return next();
+    }
+    if (!allowedSet.has(effectiveOrigin)) {
+      recordAuditEvent('origin_rejected', { origin: effectiveOrigin, path: req.path, method, ip: getClientIp(req) });
       return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin request denied by ALLOWED_ORIGINS policy', req.requestId, false);
     }
     return next();
   }
 
   // CSRF defense for cookie-authenticated state-changing requests when ALLOWED_ORIGINS is not explicitly configured
-  if (hasCookieAuth && origin) {
+  if (hasCookieAuth) {
+    if (secFetchSite === 'cross-site') {
+      recordAuditEvent('origin_rejected', { origin: effectiveOrigin || 'cross-site', path: req.path, method, ip: getClientIp(req) });
+      return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin cookie request denied', req.requestId, false);
+    }
+    if (!effectiveOrigin) {
+      if (secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && !hasCustomHeader) {
+        recordAuditEvent('origin_rejected', { origin: 'missing', path: req.path, method, ip: getClientIp(req) });
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Missing origin header on cookie-authenticated request', req.requestId, false);
+      }
+      return next();
+    }
     const expectedHosts = new Set<string>();
     if (baseUrl) {
       try { expectedHosts.add(new URL(baseUrl).origin); } catch { /* ignore */ }
     }
-    const xfHost = typeof req.headers?.['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
-    const reqHost = xfHost || (typeof req.headers?.host === 'string' ? req.headers.host.trim() : '');
-    if (reqHost) {
-      expectedHosts.add(`https://${reqHost}`);
-      expectedHosts.add(`http://${reqHost}`);
+    const trustProxy = Boolean(req?.app?.get?.('trust proxy'));
+    const xfHost = trustProxy && typeof req.headers?.['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+    const rawHost = xfHost || (typeof req.headers?.host === 'string' ? req.headers.host.trim() : '');
+    if (rawHost && /^[A-Za-z0-9.\-\[\]:]{1,253}$/.test(rawHost)) {
+      expectedHosts.add(`https://${rawHost}`);
+      expectedHosts.add(`http://${rawHost}`);
     }
-    if (!expectedHosts.has(origin)) {
-      recordAuditEvent('origin_rejected', { origin, path: req.path, method, ip: getClientIp(req) });
+    if (!expectedHosts.has(effectiveOrigin)) {
+      recordAuditEvent('origin_rejected', { origin: effectiveOrigin, path: req.path, method, ip: getClientIp(req) });
       return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin cookie request denied', req.requestId, false);
     }
   }
@@ -1177,14 +1476,42 @@ export function isFolderWithinConfinement(req: any, resolvedFolder: string | nul
   return candidate === rootFolder || candidate.startsWith(`${rootFolder}/`);
 }
 
+export function requireInteractiveOrDriveManage(req: any, res: any, next: any) {
+  if (req.authType === 'pat' || req.isPat) {
+    if (req.tokenConfinement) {
+      recordAuditEvent('pat_drive_manage_confined_denied', {
+        userId: req.userId ? String(req.userId) : null,
+        tokenId: req.tokenId || null,
+        path: req.path,
+        method: req.method,
+      });
+      return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Confined personal access tokens cannot add, link, or unlink drives', req.requestId, false);
+    }
+    const scopes: string[] = Array.isArray(req.tokenScopes) ? req.tokenScopes : [];
+    if (!scopes.includes('drives:manage') && !scopes.includes('*')) {
+      recordAuditEvent('auth_scope_denied', {
+        userId: req.userId,
+        tokenId: req.tokenId,
+        requiredScope: 'drives:manage',
+        scopes,
+        path: req.originalUrl || req.url || req.path,
+        method: req.method,
+      });
+      return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, "Personal access token missing required 'drives:manage' scope", req.requestId, false);
+    }
+  }
+  return next();
+}
+
 /**
- * Enforces API-token scope ('read' | 'write' | 'delete' | 'share') and optional accountId / rootFolderId confinement.
+ * Enforces API-token scope ('read' | 'write' | 'delete' | 'share' | 'drives:manage') and optional accountId / rootFolderId confinement.
  */
 function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
   const fullPath = String(req.originalUrl || req.url || req.path || '');
   const pathOnly = fullPath.split('?')[0];
 
-  // Defense-in-depth: PATs may never manage tokens, sessions, account settings, or admin endpoints
+  // Defense-in-depth: PATs may never manage tokens, sessions, account settings, key backups, or admin endpoints
+  const methodUpper = String(req.method || 'GET').toUpperCase();
   if (
     req.authType === 'pat' &&
     (
@@ -1193,7 +1520,9 @@ function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
       pathOnly === '/api/sessions' ||
       pathOnly.startsWith('/api/sessions/') ||
       pathOnly === '/api/user/settings' ||
-      pathOnly.startsWith('/api/admin/')
+      pathOnly.startsWith('/api/admin/') ||
+      pathOnly === '/api/jobs/health' ||
+      /^\/api\/accounts\/[^/]+\/encryption\/key-backup\/?$/.test(pathOnly)
     )
   ) {
     recordAuditEvent('pat_privileged_route_denied', {
@@ -1206,21 +1535,54 @@ function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
     return false;
   }
 
+  const isDriveManageRoute =
+    pathOnly === '/api/tgdrive/register' ||
+    pathOnly === '/api/auth/drive-link' ||
+    pathOnly === '/api/auth/onedrive-link' ||
+    pathOnly === '/auth/link' ||
+    (methodUpper === 'DELETE' && /^\/api\/accounts\/[^/]+\/?$/.test(pathOnly));
+
+  if (req.authType === 'pat' && isDriveManageRoute) {
+    if (req.tokenConfinement) {
+      recordAuditEvent('pat_drive_manage_confined_denied', {
+        userId: req.userId ? String(req.userId) : null,
+        tokenId: req.tokenId || null,
+        path: pathOnly,
+        method: methodUpper,
+      });
+      apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Confined personal access tokens cannot add, link, or unlink drives', req.requestId, false);
+      return false;
+    }
+    const scopes: string[] = Array.isArray(req.tokenScopes) ? req.tokenScopes : [];
+    if (!scopes.includes('drives:manage') && !scopes.includes('*')) {
+      recordAuditEvent('auth_scope_denied', {
+        userId: req.userId,
+        tokenId: req.tokenId,
+        requiredScope: 'drives:manage',
+        scopes,
+        path: fullPath,
+        method: methodUpper,
+      });
+      apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, "Personal access token missing required 'drives:manage' scope", req.requestId, false);
+      return false;
+    }
+    return true;
+  }
+
   if (pathOnly === '/mcp' || pathOnly === '/api/mcp') {
     return true;
   }
 
   const scopes: string[] | undefined = req.tokenScopes;
   if (Array.isArray(scopes)) {
-    const method = String(req.method || 'GET').toUpperCase();
     let requiredScope = 'read';
-    if (/^\/api\/share/i.test(fullPath) && method !== 'GET' && method !== 'HEAD') {
+    if (/^\/api\/share/i.test(fullPath) && methodUpper !== 'GET' && methodUpper !== 'HEAD') {
       requiredScope = 'share';
     } else if (pathOnly === '/api/archive/zip-ticket' || pathOnly === '/api/download-tickets') {
       requiredScope = 'read';
-    } else if (method === 'DELETE' || /\/(delete|trash\/empty|permanent)/i.test(fullPath)) {
+    } else if (methodUpper === 'DELETE' || /\/(delete|trash\/empty|permanent)/i.test(fullPath)) {
       requiredScope = 'delete';
-    } else if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    } else if (methodUpper !== 'GET' && methodUpper !== 'HEAD' && methodUpper !== 'OPTIONS') {
       requiredScope = 'write';
     }
     if (!scopes.includes(requiredScope) && !scopes.includes('*')) {
@@ -1230,7 +1592,7 @@ function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
         requiredScope,
         scopes,
         path: fullPath,
-        method,
+        method: methodUpper,
       });
       apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, `Personal access token missing required '${requiredScope}' scope`, req.requestId, false);
       return false;
@@ -1243,39 +1605,61 @@ function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
       const candidateAccountIds = [
         req.params?.accountId,
         req.query?.accountId,
+        req.query?.sourceAccountId,
+        req.query?.targetAccountId,
         req.body?.accountId,
         req.body?.sourceAccountId,
         req.body?.targetAccountId,
-      ].filter((v) => typeof v === 'string' && v.trim() !== '' && v !== 'all');
+        req.body?.restoreTargetAccountId,
+      ].filter((v) => typeof v === 'string' && v.trim() !== '');
       for (const accId of candidateAccountIds) {
-        if (String(accId) !== String(confinement.accountId)) {
+        const cleanAccId = String(accId).trim();
+        if (cleanAccId === 'all' || cleanAccId === 'root') {
+          if (methodUpper !== 'GET' && methodUpper !== 'HEAD') {
+            recordAuditEvent('auth_confinement_denied', {
+              userId: req.userId,
+              tokenId: req.tokenId,
+              confinedAccountId: confinement.accountId,
+              requestedAccountId: cleanAccId,
+            });
+            apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Wildcard account operations are not allowed for account-confined tokens', req.requestId, false);
+            return false;
+          }
+          continue;
+        }
+        if (cleanAccId !== String(confinement.accountId)) {
           recordAuditEvent('auth_confinement_denied', {
             userId: req.userId,
             tokenId: req.tokenId,
             confinedAccountId: confinement.accountId,
-            requestedAccountId: accId,
+            requestedAccountId: cleanAccId,
           });
           apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a different storage account', req.requestId, false);
           return false;
         }
       }
     }
-    if (confinement.rootFolderId) {
-      const rootFolder = String(confinement.rootFolderId);
+    if (confinement.rootFolderId && String(confinement.rootFolderId).trim() !== 'root') {
+      const rootFolder = String(confinement.rootFolderId).trim().replace(/^\/+|\/+$/g, '');
       const candidateFolders = [
         req.query?.folderId,
+        req.query?.sourceFolderId,
+        req.query?.targetFolderId,
         req.body?.folderId,
         req.body?.parentId,
+        req.body?.sourceFolderId,
         req.body?.targetFolderId,
       ].filter((v) => typeof v === 'string' && v.trim() !== '');
       for (const folder of candidateFolders) {
-        const f = String(folder);
-        if (f !== rootFolder && !f.startsWith(`${rootFolder}/`)) {
+        const f = String(folder).trim().replace(/^\/+|\/+$/g, '');
+        // Always reject explicit root requests; for slash-delimited TG Drive paths also check immediately.
+        // Opaque Google Drive / OneDrive subfolder IDs are verified via ancestor traversal in route handlers.
+        if (f === 'root' || f === '' || (f.includes('/') && f !== rootFolder && !f.startsWith(`${rootFolder}/`))) {
           recordAuditEvent('auth_confinement_denied', {
             userId: req.userId,
             tokenId: req.tokenId,
             confinedRootFolderId: rootFolder,
-            requestedFolderId: f,
+            requestedFolderId: f || String(folder),
           });
           apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Token is confined to a specific root folder', req.requestId, false);
           return false;
@@ -1298,8 +1682,10 @@ const requireAuth = async (req: any, res: any, next: any) => {
   }
 
   // Accept Authorization: Bearer header or HttpOnly session cookie (never URL query ?token=)
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const cookieToken = !bearerToken ? parseSessionCookie(req) : null;
+  // Never fall back to session cookie if an Authorization header was explicitly provided (prevents header/cookie CSRF desync)
+  const hasAuthHeader = Boolean(authHeader.trim());
+  const bearerToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : null;
+  const cookieToken = !hasAuthHeader ? parseSessionCookie(req) : null;
   const token = bearerToken || cookieToken;
   if (token && token.length <= 256) {
     const clientIp = getClientIp(req);
@@ -1515,13 +1901,32 @@ const baseUrl     = (process.env.APP_URL || '').replace(/\/$/, '');
 const redirectUri = `${baseUrl}/auth/google/callback`;
 const oauth2Client = new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, redirectUri);
 
-async function createOAuthState(database: any, userId: string, provider: 'google' | 'microsoft') {
+const OAUTH_NONCE_COOKIE_NAME = 'cloudyte_oauth_nonce';
+
+function issueOAuthBrowserNonce(req: any, res: any): string {
+  const nonce = crypto.randomBytes(32).toString('base64url');
+  const nonceHash = crypto.createHash('sha256').update(nonce).digest('hex');
+  setHttpOnlyCookie(req, res, OAUTH_NONCE_COOKIE_NAME, nonce, 10 * 60, '/auth');
+  return nonceHash;
+}
+
+function verifyAndClearOAuthBrowserNonce(req: any, res: any, expectedNonceHash: string | null | undefined): boolean {
+  if (!expectedNonceHash) return true; // Bot-initiated OAuth link opened in external browser
+  const cookieNonce = getCookieValue(req, OAUTH_NONCE_COOKIE_NAME);
+  setHttpOnlyCookie(req, res, OAUTH_NONCE_COOKIE_NAME, '', 0, '/auth');
+  if (!cookieNonce) return false;
+  const actualHash = crypto.createHash('sha256').update(cookieNonce).digest('hex');
+  return timingSafeEqualStrings(actualHash, String(expectedNonceHash));
+}
+
+async function createOAuthState(database: any, userId: string, provider: 'google' | 'microsoft', nonceHash?: string) {
   const state = crypto.randomBytes(32).toString('base64url');
   const stateHash = crypto.createHash('sha256').update(state).digest('hex');
   await database.collection('oauth_states').insertOne({
     stateHash,
     userId: String(userId),
     provider,
+    nonceHash: nonceHash || null,
     createdAt: new Date(),
     expiresAt: new Date(Date.now() + 10 * 60 * 1000),
   });
@@ -1645,6 +2050,9 @@ export {
   baseUrl,
   redirectUri,
   oauth2Client,
+  OAUTH_NONCE_COOKIE_NAME,
+  issueOAuthBrowserNonce,
+  verifyAndClearOAuthBrowserNonce,
   createOAuthState,
   consumeOAuthState,
 };

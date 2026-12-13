@@ -28,15 +28,17 @@ Most endpoints require user authentication. Cloudyte supports two credential typ
    ```http
    Authorization: Bearer pat_<token>
    ```
-   *(For privilege isolation, PATs are blocked with `403 FORBIDDEN` from managing sessions `/api/sessions*`, tokens `/api/tokens*`, user settings `/api/user/settings`, or `/api/admin/*` routes, even if created by an admin user.)*
+   *(For privilege isolation, PATs are blocked with `403 FORBIDDEN` from managing sessions `/api/sessions*`, tokens `/api/tokens*`, user settings `/api/user/settings`, `/api/admin/*`, `/api/jobs/health`, and E2EE key backups `/api/accounts/:id/encryption/key-backup`, even if created by an admin user. Drive registration/unlinking/OAuth-link endpoints additionally require an unconfined PAT carrying the explicit `drives:manage` scope.)*
+   *(Requests that include an `Authorization` header are authenticated strictly via that header and never fall back to the `cloudyte_session` cookie.)*
 
 *Media Playback & Download Tickets (No Query-String Tokens):*
 - Query-string authentication (`?token=...`) is **rejected (`401 UNAUTHORIZED`)** across all endpoints to prevent credential leakage in URLs, logs, and referrers.
 - For native media players, download managers, or external tools that cannot set `Authorization` headers or cookies, issue a short-lived or single-use **Download Ticket** (`POST /api/download-tickets` -> `GET /api/download/ticket/:ticket`) or an HMAC-signed media URL (`GET /api/media-link/:accountId/:fileId`).
 
-*Origin / CSRF Protection:*
-- When `ALLOWED_ORIGINS` (comma-separated origin list) is configured, state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying an `Origin` header are validated strictly against the allowlist (`403 FORBIDDEN` on mismatch).
-- Even when `ALLOWED_ORIGINS` is unset, cookie-authenticated state-changing requests require a matching same-origin `Origin` header.
+*Origin / CSRF Protection & Public Base URLs:*
+- When `ALLOWED_ORIGINS` (comma-separated origin list) is configured, state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying an `Origin` or `Referer` header are validated strictly against the allowlist (`403 FORBIDDEN` on mismatch).
+- Cookie-authenticated state-changing requests (using `cloudyte_session` or Temp-Drop cookies `cloudyte_td_own_*` / `cloudyte_td_pin_*`) require a valid same-origin/allowlisted `Origin` or `Referer` header (or same-origin/same-site `Sec-Fetch-Site` / `X-Requested-With`); requests missing all of these headers are rejected with `403 FORBIDDEN`.
+- Generated public URLs (`shareUrl`, `downloadUrl`) only trust `APP_URL`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, or loopback `Host` headers and fall back to relative paths when an untrusted `Host` / `X-Forwarded-Host` header is sent.
 
 *Admin Basic Auth:*
 When `ADMIN_USERNAME` and `ADMIN_PASSWORD` are explicitly configured in the server environment, admin endpoints also accept HTTP Basic Auth (default credentials are disabled outside automated tests):
@@ -48,7 +50,7 @@ Authorization: Basic <base64(admin_username:admin_password)>
 
 ## 3. Public & Auth Endpoints
 
-> **Rate Limiting:** `/api/login` and `/api/register` are rate-limited to 10 requests per minute per IP address. Upload requests are limited to 30 per 15 minutes per IP by default and can be changed with `UPLOAD_REQUESTS_PER_WINDOW`. Exceeding a limit returns HTTP `429` with an `error` message and machine-readable `code: "RATE_LIMITED"`.
+> **Rate Limiting:** `/api/login` and `/api/register` are rate-limited to 10 requests per minute per IP address. Upload requests are limited to 30 per 15 minutes per IP by default (`UPLOAD_REQUESTS_PER_WINDOW`), and heavy mutation routes (`/api/files/move`, `/api/files/copy`, `/api/backups/*`, `/api/transfers/*`) are also rate-limited. Exceeding a limit returns HTTP `429` with an `error` message and machine-readable `code: "RATE_LIMITED"`.
 
 New server-level, upload, and rate-limit errors retain the existing string `error` field for compatibility and also include a stable `code` and `requestId` where available. Uploads are rejected with `507 INSUFFICIENT_STORAGE` when the server temporary directory does not have the configured free-space reserve. Provider uploads and cross-account transfers are bounded by per-account concurrency limits to prevent upstream overload.
 
@@ -123,7 +125,8 @@ Register a new user account if public registration is enabled. Subject to rate l
     "success": true
   }
   ```
-- **Errors:** `400 Bad Request` (missing fields, username taken, registration disabled), `429 Too Many Requests`.
+- **Validation Rules:** `username` must be `3–64` characters with no control characters; `password` must be `8–72` UTF-8 bytes (matching bcrypt's 72-byte input boundary).
+- **Errors:** `400 Bad Request` (missing/invalid fields, password > 72 UTF-8 bytes, username taken, registration disabled), `429 Too Many Requests`.
 
 ### 3.4 User Login (with Progressive Throttling & Lockout)
 Authenticate with username and password to receive a persistent session token and an `HttpOnly` `cloudyte_session` cookie (`SameSite=None; Secure; Partitioned` over HTTPS, `SameSite=Lax` on local HTTP).
@@ -178,10 +181,12 @@ Issue scoped, revocable API tokens for CLI tools, AI assistants (MCP/OpenAPI), a
   - `write`: Upload files, create folders, rename, copy, move, and manage upload sessions.
   - `delete`: Soft-delete files, permanently delete files, and empty trash.
   - `share`: Create or revoke public share links (`/api/share*`).
-- **Privilege Isolation:** PATs never inherit admin privileges and are always blocked from `/api/admin/*`, `/api/tokens*`, `/api/sessions*`, and `/api/user/settings`.
-- **Account & Folder Confinement:**
-  - If `accountId` is set on the token, `GET /api/accounts` and `GET /api/shares` are filtered to that account, and requests targeting any other `accountId` are rejected with `403 FORBIDDEN`.
-  - If `rootFolderId` is set on the token, requests targeting folders, files, downloads, shares, or manifests outside that root folder path are rejected with `403 FORBIDDEN`.
+  - `drives:manage`: Register Telegram Drives (`POST /api/tgdrive/register`), initiate OAuth drive links (`GET /api/auth/drive-link`, `GET /api/auth/onedrive-link`, `GET /auth/link`), and disconnect drives (`DELETE /api/accounts/:id`). *(Default OFF; cannot be combined with `accountId` or `rootFolderId` confinement.)*
+- **Privilege Isolation:** PATs never inherit admin privileges and are always blocked (`403 FORBIDDEN`) from `/api/admin/*`, `/api/tokens*`, `/api/sessions*`, `/api/user/settings`, `/api/jobs/health`, and `/api/accounts/:id/encryption/key-backup`. Drive management routes require either an interactive session or an unconfined PAT with `drives:manage`.
+- **Account & Folder Confinement (All Providers):**
+  - If `accountId` is set on the token, `GET /api/accounts`, `GET /api/storage/summary`, `GET /api/shares`, `GET /api/jobs`, `GET /api/temp-rooms`, and `GET /api/trash` are filtered to that account, and requests targeting any other `accountId` (including jobs, backups, restores, and shares) are rejected with `403 TOKEN_SCOPE_DENIED`.
+  - If `rootFolderId` is set on the token, confinement is enforced across **Telegram Drive, Google Drive, and OneDrive** (including full parent-chain verification on Google Drive and OneDrive) across listings, `?search=`, thumbnails, media links, downloads, download tickets, uploads, renames, moves/copies, trash, shares, archives, backups, Temp Spaces, manifests, and MCP tools.
+  - Folder-confined PATs are also blocked (`403 TOKEN_SCOPE_DENIED`) from whole-account TG Drive import/export (`POST /api/tgdrive/:accountId/import`, `GET /api/tgdrive/:accountId/export`) and wildcard trash emptying (`DELETE /api/trash?accountId=all`).
 - **List Active Tokens:** `GET /api/tokens`
   - **Response (200 OK):** Array of `{ id, tokenId, name, tokenPreview, scopes, accountId, rootFolderId, createdAt, lastUsedAt, expiresAt }`. The full secret `token` is **only returned once** at creation time and is masked (`pat_xxxxxx…yyyy`) in subsequent listings.
 - **Create Token:** `POST /api/tokens`
@@ -346,7 +351,7 @@ Returns storage usage, quota, file count, and per-category byte breakdown for a 
 ### 5.3 Delete / Unlink Account
 Disconnects a storage provider from the user's account.
 - **Method & Route:** `DELETE /api/accounts/:id`
-- **Auth Required:** Yes
+- **Auth Required:** Yes (interactive session or unconfined PAT with `drives:manage` scope)
 - **Response (200 OK):** `{ "success": true }`
 
 ---
@@ -360,13 +365,13 @@ When building an Android app or client that needs to link Google Drive or Micros
    The Cloudyte server is configured with an `APP_URL` (for example `https://cloudyte.example.com`). The OAuth callback URLs are registered as:
    - Google: `${APP_URL}/auth/google/callback`
    - Microsoft OneDrive: `${APP_URL}/auth/microsoft/callback` (or configured via `MICROSOFT_REDIRECT_URI`)
-2. **Session State Handshake:**
-   When the client requests an authorization URL, the server creates a random, short-lived, one-time OAuth `state` record in MongoDB associated with the authenticated user and provider. The raw session token is not sent to Google or Microsoft. When the provider redirects back to the callback URL, the server consumes and validates the state record, attributes the tokens to the correct user ID, and completes the link.
+2. **Session State & Browser Nonce Handshake:**
+   When the client requests an authorization URL, the server creates a random, short-lived, one-time OAuth `state` record in MongoDB associated with the authenticated user and provider, and issues an `HttpOnly` `cloudyte_oauth_nonce` cookie (path `/auth`, 10-minute TTL) whose SHA-256 hash is stored on the state record. The raw session token is never sent to Google or Microsoft. When the provider redirects back to `/auth/google/callback` or `/auth/microsoft/callback`, the server consumes the one-time `state` and verifies the `cloudyte_oauth_nonce` cookie (returning `403` on missing/mismatched browser session) before exchanging tokens and linking the account. *(OAuth links initiated from the Telegram bot omit the browser nonce cookie and continue to work in external mobile browsers.)*
 
 #### 5.3.1 Google Drive OAuth Linking Endpoint
-Generates the Google OAuth consent URL for the authenticated user.
+Generates the Google OAuth consent URL for the authenticated user and sets the `cloudyte_oauth_nonce` cookie.
 - **Method & Route:** `GET /api/auth/drive-link`
-- **Auth Required:** Yes (`Authorization: Bearer <session_token>`)
+- **Auth Required:** Yes — interactive session or unconfined PAT with `drives:manage` scope (`cloudyte_oauth_nonce` cookie is still validated in the browser callback)
 - **Response (200 OK):**
   ```json
   {
@@ -375,9 +380,9 @@ Generates the Google OAuth consent URL for the authenticated user.
   ```
 
 #### 5.3.2 OneDrive OAuth Linking Endpoint
-Generates the Microsoft OneDrive OAuth consent URL for the authenticated user.
+Generates the Microsoft OneDrive OAuth consent URL for the authenticated user and sets the `cloudyte_oauth_nonce` cookie.
 - **Method & Route:** `GET /api/auth/onedrive-link`
-- **Auth Required:** Yes (`Authorization: Bearer <session_token>`)
+- **Auth Required:** Yes — interactive session or unconfined PAT with `drives:manage` scope (`cloudyte_oauth_nonce` cookie is still validated in the browser callback)
 - **Response (200 OK):**
   ```json
   {
@@ -386,29 +391,27 @@ Generates the Microsoft OneDrive OAuth consent URL for the authenticated user.
   ```
 
 #### 5.3.3 Android / Native Client Integration Steps for OAuth:
-1. **Call the Link Endpoint:** In your native app, make an authorized HTTP GET call to `GET /api/auth/drive-link` or `GET /api/auth/onedrive-link`.
-2. **Open in Custom Tab / WebView:**
-   - Launch the returned `url` in **Android Chrome Custom Tabs** or an in-app browser with cookies enabled.
-3. **Consent & Callback Execution:**
+1. **Call the Link Endpoint in the Same Browser/Cookie Context:** Because web OAuth callbacks verify the `cloudyte_oauth_nonce` cookie set when starting OAuth, native apps should either open `/auth/link` (for Google Drive) in a cookie-sharing WebView/Custom Tab authenticated with `cloudyte_session`, or forward the `Set-Cookie: cloudyte_oauth_nonce=...` cookie from `GET /api/auth/drive-link` / `GET /api/auth/onedrive-link` into the browser session handling the callback.
+2. **Consent & Callback Execution:**
    - The user signs in and accepts permissions on Google / Microsoft.
    - Google / Microsoft redirects to `${BASE_URL}/auth/google/callback?code=...&state=...` (or `${BASE_URL}/auth/microsoft/callback`).
-   - The Cloudyte server automatically exchanges the authorization code for refresh tokens, saves the linked account to the database, and responds with a success HTML page that calls `window.close()`.
-4. **Refresh Accounts List in App:**
+   - The Cloudyte server validates both the one-time `state` and `cloudyte_oauth_nonce` cookie (`403` if missing or mismatched), exchanges the authorization code for refresh tokens, saves the linked account to the database, and responds with a success HTML page that calls `window.close()`.
+3. **Refresh Accounts List in App:**
    - On returning to the app (e.g. `onResume` / Custom Tab closed), call `GET /api/accounts` to refresh the user's linked drives.
 
 #### 5.3.4 Short-Lived Media Links
 Authenticated clients can request a signed media URL when a media component cannot attach an `Authorization` header:
 
 - **Method & Route:** `GET /api/media-link/:accountId/:fileId`
-- **Auth Required:** Yes
+- **Auth Required:** Yes (enforces PAT `accountId` and `rootFolderId` confinement)
 - **Lifetime:** 10 minutes
 - **Response:** `{ "url": "...", "expiresAt": 1770000000000 }`
 
 The returned URL is bound to the exact account and file. The existing bearer-token download path remains supported for compatibility.
 
-#### 5.3.5 Direct Telegram OAuth Route (Optional)
-Used when initiating linking from Telegram Bot interactions:
-- **Route:** `GET /auth/link?tgId=<telegram_user_id>`
+#### 5.3.5 Direct Browser Redirect OAuth Route
+Redirects an interactively authenticated browser session straight to Google OAuth after issuing `cloudyte_oauth_nonce`:
+- **Route:** `GET /auth/link` *(Interactive session or unconfined PAT with `drives:manage` scope. Telegram bot users initiate OAuth via the bot's inline buttons instead.)*
 
 ---
 
@@ -416,7 +419,7 @@ Used when initiating linking from Telegram Bot interactions:
 Links a private or public Telegram **Channel**, **Group**, or **Forum Group** (with Topics enabled) as an unlimited cloud storage drive.
 *(Note: The Cloudyte bot must be added as an Administrator with post/upload permissions in the Telegram channel or group. In Forum Groups, Telegram Topics automatically map to top-level Cloudyte folders, new group media is auto-indexed in real time, and creating a top-level folder in Cloudyte creates a real Telegram Forum Topic).*
 - **Method & Route:** `POST /api/tgdrive/register`
-- **Auth Required:** Yes
+- **Auth Required:** Yes (interactive session or unconfined PAT with `drives:manage` scope; user's Telegram ID must already be linked via `/login` in the bot)
 - **Request Body (JSON):**
   ```json
   {
@@ -441,7 +444,7 @@ Links a private or public Telegram **Channel**, **Group**, or **Forum Group** (w
 Imports pre-scanned historical media messages and Forum Group topics (for example, exported via a user-account Telegram scanner script) into an existing Telegram Drive account.
 Because Telegram bots cannot iterate historical messages before they joined, importing a JSON index allows the bot (once added as Administrator) to fetch, stream, preview, and download all historical files by `messageId`.
 - **Method & Route:** `POST /api/tgdrive/:accountId/import`
-- **Auth Required:** Yes (`write` scope; owner of `:accountId`)
+- **Auth Required:** Yes (`write` scope; owner of `:accountId`; folder-confined PATs return `403 TOKEN_SCOPE_DENIED`)
 - **Payload Limit:** Up to `15 MB` JSON body (max `2,000` topics and `25,000` files per batch; re-imports safely skip duplicate `messageId`s).
 - **Request Body (JSON):**
   ```json
@@ -487,7 +490,7 @@ Because Telegram bots cannot iterate historical messages before they joined, imp
 ### 5.4.2 Bulk Export Telegram Drive Index (JSON)
 Downloads all non-trashed files, text notes, and Forum Topic folders of a Telegram Drive account as a portable `.json` file directly compatible with `POST /api/tgdrive/:accountId/import`.
 - **Method & Route:** `GET /api/tgdrive/:accountId/export`
-- **Auth Required:** Yes (`read` scope; owner of `:accountId`)
+- **Auth Required:** Yes (`read` scope; owner of `:accountId`; folder-confined PATs return `403 TOKEN_SCOPE_DENIED`)
 - **Response Headers:** `Content-Type: application/json; charset=utf-8`, `Content-Disposition: attachment; filename="<drive-name>-export.json"`
 - **Response (200 OK):** `{ "exportedAt": "...", "driveName": "...", "channelId": "...", "isForum": true, "topics": [...], "files": [...] }`
 
@@ -627,11 +630,11 @@ Creates a new directory in the selected drive.
 - **Response (200 OK):** `{ "success": true }`
 
 ### 6.4 Upload File & Resumable Upload Sessions
-Uploads a file to a specific storage drive and destination folder using disk-streamed staging in `TEMP_DIR` (supports files up to 2 GB with zero RAM buffering, per-user concurrency limits, daily upload byte quotas, and `Idempotency-Key` deduplication).
+Uploads a file to a specific storage drive and destination folder using disk-streamed staging in `TEMP_DIR` (supports files up to 2 GB with zero RAM buffering, pre-upload account/session/headroom validation before writing to disk, per-user concurrency limits, serialized daily upload byte quotas, and `Idempotency-Key` deduplication).
 
 #### 6.4.1 Direct Multipart Upload (`POST /api/upload/:accountId`)
 - **Method & Route:** `POST /api/upload/:accountId`
-- **Auth Required:** Yes
+- **Auth Required:** Yes (`write` scope; enforces PAT `accountId` and `rootFolderId` confinement across all providers)
 - **Headers:** `Idempotency-Key: <unique-key>` *(Optional, recommended for safe retries)*
 - **Content-Type:** `multipart/form-data`
 - **Form Fields:**
@@ -649,10 +652,10 @@ Uploads a file to a specific storage drive and destination folder using disk-str
 Recommended for large files and interrupted networks:
 1. **Create Session:** `POST /api/upload-sessions/:accountId`
    - **Headers:** `Idempotency-Key: <key>` *(Optional if passed in JSON body)*
-   - **Body (JSON):** `{ "fileName": "video.mp4", "mimeType": "video/mp4", "totalBytes": 104857600, "chunkSize": 2097152, "folderId": "root", "checksum": "<optional-sha256-hex>", "deduplicate": false, "idempotencyKey": "<key>" }` *(Note: `size` and `desiredChunkSize` are also accepted as aliases for `totalBytes` and `chunkSize`)*.
+   - **Body (JSON):** `{ "fileName": "video.mp4", "mimeType": "video/mp4", "totalBytes": 104857600, "chunkSize": 2097152, "folderId": "root", "checksum": "<optional-sha256-hex>", "deduplicate": false, "idempotencyKey": "<key>" }` *(Note: `size` and `desiredChunkSize` are also accepted as aliases for `totalBytes` and `chunkSize`; optional `providerMetadata` is sanitized to flat primitive values, max 20 keys and `<= 4 KiB`)*.
    - **Quota & Duplicate Checks:**
      - Normalizes unsafe characters/path traversal in `fileName` via `normalizeSafeFilename`.
-     - Verifies target account storage quota headroom when cached quota metadata is available (`403 INSUFFICIENT_STORAGE` if full).
+     - Verifies target account storage quota headroom when cached quota metadata is available (`403 INSUFFICIENT_STORAGE` if full) and reserves the per-user daily byte quota atomically.
      - When `deduplicate: true` and `checksum` are supplied, checks if an identical non-trashed file already exists in the target folder and returns `{ deduplicated: true, status: "completed", existingFileId }` (`200 OK`) without re-uploading.
    - **Response (`201 Created` or `200 OK` on idempotent replay):** Returns session descriptor `{ sessionId, status: "active", receivedBytes, totalBytes, chunkSize, expiresAt, ... }`.
 2. **Inspect Session State:** `GET /api/upload-sessions/:sessionId`
@@ -861,8 +864,8 @@ Duplicates a file in the destination directory or clones it across different sto
 - **Supported Queue Types:** `cross_account_transfer`, `batch_backup`, `batch_restore`, `trash_cleanup`, `thumb_generation`, `provider_sync`.
 - **Safe Move Verification Fence:** On cross-account moves (`isMove: true`), the worker verifies that the destination provider returned a real file identifier (`id` / `_id` / `messageId`) AND that `verifiedBytes === sourceSize`, then writes `sourceDeleteApproved: true` into `transfer_manifests` before deleting the source file.
 - **List Operations:** `GET /api/jobs?status=<optional_status>`
-  - Returns the authenticated user's recent background operations.
-- **Get Operation Status:** `GET /api/jobs/:jobId`
+  - Returns the authenticated user's recent background operations (when called with an account-confined PAT, automatically filtered to jobs touching only the confined `accountId`).
+- **Get Operation Status:** `GET /api/jobs/:jobId` *(returns `403 TOKEN_SCOPE_DENIED` if an account-confined PAT targets a job outside its confined account; same applies to `/stream`, `/cancel`, and `/retry`)*
   - **Response (Unified Operation Model):**
     ```json
     {
@@ -932,14 +935,14 @@ Files are private by default — uploading or copying a file never creates a pub
 2. Share is active (`active !== false` and `revoked !== true`)
 3. Share has not expired (`expiresAt`)
 4. Share download count is within `maxDownloads` (enforced atomically) and `allowDownload !== false`
-5. Optional share PIN matches via constant-time comparison (`X-Share-Pin: <pin>` header or signed `HttpOnly` unlock cookie set by `POST /s/:shareId/unlock`; query-string `?pin=` is rejected)
+5. Optional share PIN matches via async `scrypt` verification (`pinHash`, never stored in plaintext; legacy plaintext PINs remain supported for backward compatibility) via `X-Share-Pin: <pin>` header or signed `HttpOnly` unlock cookie set by `POST /s/:shareId/unlock` (query-string `?pin=` is rejected). Failed PIN attempts are throttled persistently in MongoDB (`10` failures / 15 min per share+IP and `30` failures / 15 min globally per share, returning `429 RATE_LIMITED` with `Retry-After`).
 6. Linked storage account exists and is active
 7. Underlying file still exists on the provider and is **neither trashed nor permanently deleted**
 
 ### 8.1 Create Public Share Link (File or Folder)
 Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file **or entire folder** (across Google Drive, OneDrive, or Telegram Drive) with optional expiration, download cap, and PIN protection.
 - **Method & Route:** `POST /api/share`
-- **Auth Required:** Yes (`share` scope; enforces PAT `accountId` and `rootFolderId` confinement)
+- **Auth Required:** Yes (`share` scope; enforces PAT `accountId` and `rootFolderId` confinement across all providers)
 - **Request Body (JSON):**
   ```json
   {
@@ -968,15 +971,15 @@ Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file
 
 ### 8.2 List & Revoke Public Shares
 - **List Active Shares:** `GET /api/shares`
-  - Returns the authenticated user's active shares (filtered to confined `accountId` when called with an account-confined PAT): `{ shareId, shareType, itemName, accountId, fileId, active, allowDownload, expiresAt, maxDownloads, downloadCount, hasPin, createdAt }`.
+  - Returns the authenticated user's active shares (filtered by both `accountId` and `rootFolderId` when called with a confined PAT): `{ shareId, shareType, itemName, accountId, fileId, active, allowDownload, expiresAt, maxDownloads, downloadCount, hasPin, createdAt }`.
 - **Revoke Share:** `DELETE /api/share/:shareId`
-  - Verifies share ownership (or admin) and marks the share as revoked (`revoked: true`, `revokedAt`) so `/s/:shareId`, `/api/public/share/:shareId/items`, and all `/api/public/download/:shareId*` routes immediately return `410 Gone` (`200 OK`: `{ "success": true, "revokedShareId": "..." }`).
+  - Verifies share ownership (or admin) and PAT `accountId`/`rootFolderId` confinement, then marks the share as revoked (`revoked: true`, `revokedAt`) so `/s/:shareId`, `/api/public/share/:shareId/items`, and all `/api/public/download/:shareId*` routes immediately return `410 Gone` (`200 OK`: `{ "success": true, "revokedShareId": "..." }`).
 
 ### 8.3 Public Direct Download (`GET` & `HEAD`)
 Direct binary file stream for shared files (no auth required; pass `X-Share-Pin: <pin>` header or unlock via `POST /s/:shareId/unlock` cookie if PIN-protected). For folder shares, `/api/public/download/:shareId` redirects to `/api/public/download/:shareId/zip`.
 - **Method & Route:** `GET /api/public/download/:shareId` and `HEAD /api/public/download/:shareId`
 - **Auth Required:** No
-- **Response:** Uncompressed binary file stream with exact `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `Cache-Control: private, no-cache, no-transform`, `Content-Security-Policy: sandbox; default-src 'none'`, and safe RFC 6266 `Content-Disposition: attachment`. Supports `HEAD` metadata probes (non-counting) and HTTP `Range` (`206` / `If-Range` / `416`) pause/resume. `maxDownloads` is incremented atomically per download; legitimate mid-file resume chunks from a client that already started at offset `0` within the active resume window do not double-count, while cold `Range: bytes=1-` requests are counted against `maxDownloads`.
+- **Response:** Uncompressed binary file stream with exact `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `Cache-Control: private, no-cache, no-transform`, `Content-Security-Policy: sandbox; default-src 'none'`, and safe RFC 6266 `Content-Disposition: attachment`. Supports `HEAD` metadata probes (non-counting) and HTTP `Range` (`206` / `If-Range` / `416`) pause/resume. `maxDownloads` is incremented atomically per download; legitimate mid-file resume chunks after an initial `Range: bytes=0-...` request share a **byte-budgeted** resume window capped at the file's remaining byte length (so completing a multi-part download does not double-count, while cold `Range: bytes=1-` requests and replays beyond the file's size are blocked with `410 Gone`).
 
 ### 8.4 Public Folder Share Endpoints (Gallery, Subfolder Browse & Download All ZIP)
 When a share has `shareType: "folder"`, visitors can browse subfolders, preview images inline, download individual files, or download the entire folder as a single ZIP archive (encrypted zero-knowledge files are automatically excluded, and strict folder confinement blocks IDOR access to files outside the shared subtree):
@@ -993,7 +996,7 @@ When a share has `shareType: "folder"`, visitors can browse subfolders, preview 
 Interactive folder gallery (for folder shares) or HTML preview/download page (for single-file shares) for end users.
 - **Method & Route:** `GET /s/:shareId` and `POST /s/:shareId/unlock`
 - **Auth Required:** No
-- **Response:** Single-file shares serve a self-contained HTML landing page with strict CSP and escaped metadata; unlocked folder shares mount the interactive Cloudyte Folder Gallery UI (with subfolder breadcrumbs, search, media filters, grid/list toggle, image lightbox, and one-click Download All ZIP). For PIN-protected shares, browser visits render an inline PIN entry form that posts to `POST /s/:shareId/unlock` (rate-limited after 10 failed attempts per share/IP) and sets a short-lived HMAC-signed `HttpOnly` unlock cookie; API clients can pass `X-Share-Pin: <pin>` directly or `POST /s/:shareId/unlock` with `{ "pin": "..." }`.
+- **Response:** Single-file shares serve a self-contained HTML landing page with strict CSP and escaped metadata; unlocked folder shares mount the interactive Cloudyte Folder Gallery UI (with subfolder breadcrumbs, search, media filters, grid/list toggle, image lightbox, and one-click Download All ZIP). For PIN-protected shares, browser visits render an inline PIN entry form that posts to `POST /s/:shareId/unlock` (persistently throttled after 10 failed attempts per share+IP or 30 globally per share, returning `429 RATE_LIMITED`) and sets a short-lived HMAC-signed `HttpOnly` unlock cookie; API clients can pass `X-Share-Pin: <pin>` directly or `POST /s/:shareId/unlock` with `{ "pin": "..." }`.
 
 ---
 
@@ -1099,14 +1102,14 @@ Queries structured security and operational audit records persisted in `audit_lo
 | **Health Check** | `/healthz` | GET | None | Liveness check returns `{ "ok": true, "uptimeSec": ... }` |
 | **Readiness Check** | `/readyz` | GET | None | Checks MongoDB connectivity and temp disk headroom |
 | **Login** | `/api/login` | POST | None | Progressive throttling & lockout; returns Bearer `token` + `HttpOnly` cookie |
-| **Register** | `/api/register` | POST | None | Rate limited (10/min) |
+| **Register** | `/api/register` | POST | None | Rate limited (10/min); username 3–64 chars, password 8–72 UTF-8 bytes |
 | **Active Sessions** | `/api/sessions` | GET / DELETE | Session | Interactive session only (no PATs); list or revoke active device sessions |
-| **Personal Access Tokens**| `/api/tokens` | GET / POST / DELETE | Session | Interactive session only; creates scoped PATs (`read`, `write`, `delete`, `share`); lists masked previews |
+| **Personal Access Tokens**| `/api/tokens` | GET / POST / DELETE | Session | Interactive session only; creates scoped PATs (`read`, `write`, `delete`, `share`, `drives:manage`); lists masked previews |
 | **List Drives** | `/api/accounts` | GET | Bearer / Cookie | Returns linked drives (filtered by PAT `accountId` confinement) |
 | **Storage Summary** | `/api/storage/summary` | GET | Bearer / Cookie | Pass `?accountId=<id>` or `all`; returns `usedBytes`, `totalBytes`, `fileCount`, `categories` |
-| **Google OAuth** | `/api/auth/drive-link` | GET | Bearer / Cookie | Open returned `url` in Chrome Custom Tabs |
-| **OneDrive OAuth** | `/api/auth/onedrive-link` | GET | Bearer / Cookie | Open returned `url` in Chrome Custom Tabs |
-| **Add TG Drive** | `/api/tgdrive/register` | POST | Bearer / Cookie | Pass `channelId` and `driveName` (verifies Telegram channel admin ownership) |
+| **Google OAuth** | `/api/auth/drive-link` | GET | Session / PAT (`drives:manage`) | Unconfined `drives:manage` PAT or session; sets `cloudyte_oauth_nonce` cookie validated on callback |
+| **OneDrive OAuth** | `/api/auth/onedrive-link` | GET | Session / PAT (`drives:manage`) | Unconfined `drives:manage` PAT or session; sets `cloudyte_oauth_nonce` cookie validated on callback |
+| **Add TG Drive** | `/api/tgdrive/register` | POST | Session / PAT (`drives:manage`) | Unconfined `drives:manage` PAT or session; pass `channelId` and `driveName` (verifies Telegram channel admin ownership) |
 | **List Files** | `/api/files` | GET | Bearer / Cookie | Supports `cursor`, `limit`, weak ETag 304, returns `sizeBytes`, `updatedAt` & `thumbUrl` |
 | **Thumbnail** | `/api/thumb/:accId/:fileId` | GET | Bearer / Cookie | Optimized image/video thumbnail with negative retry cache, `?s=256` |
 | **Create Folder** | `/api/folders` | POST | Bearer / Cookie | Pass `name` & `parentId` |
@@ -1118,17 +1121,17 @@ Queries structured security and operational audit records persisted in `audit_lo
 | **Trash Management** | `/api/trash` | GET / POST / DELETE | Bearer / Cookie | List trashed files, `/api/trash/restore`, or permanent delete |
 | **Move File** | `/api/files/move` | POST | Bearer / Cookie | Supports same-drive & cross-drive transfers (`?async=true` for job queue) |
 | **Copy File** | `/api/files/copy` | POST | Bearer / Cookie | Supports same-drive & cross-drive cloning (`?async=true` for job queue) |
-| **Jobs Queue** | `/api/jobs` | GET / POST | Bearer / Cookie | Unified Operation model, SSE `/stream` (max 5/user), `/cancel`, `/retry` |
+| **Jobs Queue** | `/api/jobs` | GET / POST | Bearer / Cookie | Unified Operation model (confined by PAT `accountId`), SSE `/stream` (max 5/user), `/cancel`, `/retry` |
 | **Queue Health** | `/api/jobs/health` | GET | Admin | Multi-queue worker heartbeat and queue depth status (admin-only) |
 | **Batch Backups** | `/api/backups/batch` | POST | Bearer / Cookie | Background batch backup, `/:jobId/verify`, and conflict-safe `/:jobId/restore` |
-| **Share Links** | `/api/share` & `/api/shares` | POST / GET / DELETE | Bearer / Cookie | 128-bit 7-point validated shares with `expiresInHours`, `maxDownloads`, `pin`, and revocation |
-| **Public Download**| `/api/public/download/:shareId`| GET / HEAD | None | 7-point validated direct download with atomic `maxDownloads`, `HEAD`, `Content-Length`, & `Range` resume |
+| **Share Links** | `/api/share` & `/api/shares` | POST / GET / DELETE | Bearer / Cookie | 128-bit 7-point validated shares with `expiresInHours`, `maxDownloads`, scrypt-hashed `pin`, and revocation |
+| **Public Download**| `/api/public/download/:shareId`| GET / HEAD | None | 7-point validated direct download with atomic `maxDownloads`, `HEAD`, `Content-Length`, & byte-budgeted `Range` resume |
 | **Temp Spaces** | `/api/temp-rooms` | POST / GET / PATCH / DELETE | Auth (Create/Manage) / Link (Visit) | Authenticated user/admin temporary spaces (temp disk or bound Drive) shareable by link with optional passcode & ZIP download |
 | **AI Bridge / MCP** | `/mcp` & `/api/openapi.json` | POST / GET | Bearer (PAT) | Streamable HTTP MCP server (max 20-item JSON-RPC batch) & OpenAPI 3.1 spec |
 | **CLI Download** | `/api/cli/download` | GET | None | Downloads zero-dependency `cloudyte.mjs` terminal CLI (HTTPS enforced on remote hosts) |
-| **Put Key Backup** | `/api/accounts/:id/encryption/key-backup` | PUT | Bearer / Cookie | Store opaque PBKDF2-wrapped encryption key backup |
-| **Get Key Backup** | `/api/accounts/:id/encryption/key-backup` | GET | Bearer / Cookie | Retrieve opaque wrapped encryption key backup |
-| **Delete Key Backup**| `/api/accounts/:id/encryption/key-backup` | DELETE | Bearer / Cookie | Delete stored key backup (`204 No Content`) |
+| **Put Key Backup** | `/api/accounts/:id/encryption/key-backup` | PUT | Session | Interactive session only (no PATs); store opaque PBKDF2-wrapped encryption key backup |
+| **Get Key Backup** | `/api/accounts/:id/encryption/key-backup` | GET | Session | Interactive session only (no PATs); retrieve opaque wrapped encryption key backup |
+| **Delete Key Backup**| `/api/accounts/:id/encryption/key-backup` | DELETE | Session | Interactive session only (no PATs); delete stored key backup (`204 No Content`) |
 | **Admin Metrics** | `/api/admin/metrics` | GET | Admin | Full process, disk, provider, queue, cache, and alert telemetry (interactive admin only) |
 | **Admin Audit Logs** | `/api/admin/audit-logs` | GET | Admin | Query structured security and operational audit records (interactive admin only) |
 
@@ -1192,7 +1195,7 @@ In addition to the `file` multipart binary field, include the following form fie
 - **`POST /api/share`**: Immediately returns HTTP `409 Conflict` with `code: "ENCRYPTED_SHARE_UNSUPPORTED"` and never creates a public `shareId`.
 
 ### 11.6 Optional Zero-Knowledge Key Backup Endpoints
-Clients may store an opaque PBKDF2-wrapped key backup per account. The server never receives the recovery passphrase or unwrapped content key.
+Clients may store an opaque PBKDF2-wrapped key backup per account. The server never receives the recovery passphrase or unwrapped content key. **All key-backup routes require an interactive session (PATs return `403 FORBIDDEN`).**
 - **`PUT /api/accounts/:accountId/encryption/key-backup`**
   - Request Body:
     ```json
@@ -1316,20 +1319,20 @@ Configure `TELEGRAM_WORKER_BOT_TOKENS` (comma-, semicolon-, or newline-separated
 ### 13.1 Temp Spaces (`/api/temp-rooms/*`)
 Expiring temporary share & collect spaces supporting either server temp-disk storage or owner-bound Drive storage (`storageMode: "temp_disk" | "drive"`).
 - **Create & Manage Spaces (Auth Required):**
-  - `POST /api/temp-rooms` — Authenticated users & admins only (`requireAuth`; non-admin users capped at **50 active spaces**). Unauthenticated callers receive `401`.
-  - `GET /api/temp-rooms` — Lists the authenticated user's active Temp Spaces.
-  - `PATCH /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode/files/:fileId` — Authenticated room owner or admin only (`401` if unauthenticated, `403` for non-owners).
+  - `POST /api/temp-rooms` — Authenticated users & admins only (`requireAuth`; non-admin users capped at **50 active spaces**; enforces PAT `accountId`/`rootFolderId` confinement across all providers). Unauthenticated callers receive `401`.
+  - `GET /api/temp-rooms` — Lists the authenticated user's active Temp Spaces (filtered by PAT `accountId`/`rootFolderId` confinement).
+  - `PATCH /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode/files/:fileId` — Authenticated room owner or admin only (`401` if unauthenticated, `403` for non-owners or outside PAT confinement).
 - **Visit & Use Shared Link (Optional Auth):**
   - `GET /api/temp-rooms/:roomCode` — Opens a shared Temp Space link (respects `upload_only` file hiding and optional passcode).
-  - **Passcode Protection:** Pass `X-Temp-Passcode: <passcode>` header on protected spaces (query-string `?passcode=` is rejected). Successful unlock sets an HMAC-signed `HttpOnly` cookie for subsequent downloads. Passcodes are hashed with async `scrypt` and enforce a **10-minute lockout after 8 failed attempts** per space/IP (`429 RATE_LIMITED`).
-  - `POST /api/temp-rooms/:roomCode/upload` — Atomically enforces per-space file count and byte quotas (`findOneAndUpdate` with rollback on provider failure).
+  - **Passcode Protection:** Pass `X-Temp-Passcode: <passcode>` header on protected spaces (query-string `?passcode=` is rejected). Successful unlock sets an HMAC-signed `HttpOnly` cookie (`cloudyte_td_pin_<roomCode>`) for subsequent downloads. Passcodes are hashed with async `scrypt` and enforce a **10-minute lockout after 8 failed attempts** per space/IP (`429 RATE_LIMITED`).
+  - `POST /api/temp-rooms/:roomCode/upload` — Validates room existence, expiry, passcode/owner access, `download_only` mode, file count/byte quota, and temp disk headroom **before** staging multipart uploads on disk, and atomically enforces per-space quotas (`findOneAndUpdate` with rollback on provider failure).
   - `GET /api/temp-rooms/:roomCode/files/:fileId/download` — Supports `?preview=1` (safe media/PDF inline sandbox), HTTP `Range`, and forces `attachment` + sandbox CSP on downloads.
   - `GET /api/temp-rooms/:roomCode/zip` — Streams a ZIP archive bounded by per-user/IP download concurrency slots.
-  - `POST /api/temp-rooms/:roomCode/files/:fileId/save-to-drive` — Authenticated users can copy any temp-disk file into their own linked drive (checks `MIN_TEMP_FREE_BYTES` headroom).
+  - `POST /api/temp-rooms/:roomCode/files/:fileId/save-to-drive` — Authenticated users can copy any temp-disk file into their own linked drive (checks `MIN_TEMP_FREE_BYTES` headroom and PAT confinement).
 
 ### 13.2 AI Bridge & MCP Server (`/mcp`, `/api/openapi.json`, `/api/ai/*`)
 - **OpenAPI Spec:** `GET /api/openapi.json` (unauthenticated schema describing Bearer-authenticated AI endpoints).
-- **MCP Endpoint:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0, authenticated via `Authorization: Bearer <PAT>`). Batch requests are capped at **20 JSON-RPC items** (`400 BAD_REQUEST` if exceeded) and executed sequentially.
+- **MCP Endpoint:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0, authenticated via `Authorization: Bearer <PAT>`). Batch requests are capped at **20 JSON-RPC items** (`400 BAD_REQUEST` if exceeded) and executed sequentially. All MCP tools enforce provider-aware PAT `accountId` and `rootFolderId` confinement, and `create_share_link` stores Share PINs as `scrypt` hashes (`pinHash`).
 - **URL Upload SSRF Protection (`POST /api/ai/upload-from-url/:accountId`):** Resolves DNS before connecting and blocks private, loopback, link-local, multicast, IPv4-mapped IPv6, NAT64, Teredo, 6to4, and non-global IPv6 addresses across redirects.
 
 ### 13.3 Terminal CLI (`GET /api/cli/download`)
@@ -1338,6 +1341,7 @@ Expiring temporary share & collect spaces supporting either server temp-disk sto
 
 ### 13.4 Production Security Environment Requirements
 - **`MEDIA_SIGNING_SECRET`**: **Required when `NODE_ENV=production`** (server refuses to start if unset; ephemeral CSPRNG secret used in development).
+- **`APP_URL` / `ALLOWED_HOSTS` / `ALLOWED_ORIGINS`**: Configure `APP_URL` (or comma-separated `ALLOWED_HOSTS` / `ALLOWED_ORIGINS`) in production so generated share and download links use trusted public hostnames instead of falling back to relative paths.
 - **`ADMIN_USERNAME` / `ADMIN_PASSWORD`**: Must be explicitly configured to enable Admin Basic Auth (default `admin:password` is disabled outside test mode).
 - **`ALLOW_IFRAME_EMBED`**: Set to `"true"` only if embedding Cloudyte inside a trusted iframe (defaults to strict `X-Frame-Options: DENY` and `frame-ancestors 'none'` in production).
 

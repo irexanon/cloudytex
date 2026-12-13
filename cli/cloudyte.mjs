@@ -367,7 +367,7 @@ async function cmdShare(positionals, flags) {
     token,
     body: { accountId, fileId },
   });
-  console.log(`Share URL: ${data.url || `${baseUrl}/s/${data.shareId}`}`);
+  console.log(`Share URL: ${data.shareUrl || data.url || `${baseUrl}/s/${data.shareId}`}`);
 }
 
 async function cmdTemp(positionals, flags) {

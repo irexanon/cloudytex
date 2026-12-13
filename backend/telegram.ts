@@ -26,6 +26,53 @@ import { encodeOneDriveSearchTerm } from './protocol.ts';
 const SALT_ROUNDS = 10;
 const DUMMY_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8d2G6u3mP6tN8xH8gH3L5vC6pQ7n2a';
 
+function escapeTgMarkdown(val: unknown): string {
+  return String(val ?? '').replace(/([\\_*`[\]])/g, '\\$1');
+}
+
+function escapeTgCode(val: unknown): string {
+  return String(val ?? '').replace(/[`\\]/g, "'");
+}
+
+function buildValidAppShareUrl(shareId: string): string | null {
+  const raw = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/s/${encodeURIComponent(shareId)}`;
+  } catch {
+    return null;
+  }
+}
+
+const botRegisterAttempts = new Map<string, { count: number; resetAt: number }>();
+const BOT_REGISTER_WINDOW_MS = 15 * 60 * 1000;
+const BOT_REGISTER_MAX_ATTEMPTS = 5;
+
+function checkBotRegisterRateLimit(tgId: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const entry = botRegisterAttempts.get(tgId);
+  if (!entry || entry.resetAt <= now) {
+    botRegisterAttempts.set(tgId, { count: 1, resetAt: now + BOT_REGISTER_WINDOW_MS });
+    if (botRegisterAttempts.size > 2000) {
+      for (const [k, v] of botRegisterAttempts.entries()) {
+        if (v.resetAt <= now) botRegisterAttempts.delete(k);
+      }
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= BOT_REGISTER_MAX_ATTEMPTS) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  entry.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function isPrivateChat(ctx: any): boolean {
+  return ctx?.chat?.type === 'private';
+}
+
 // Shared helpers/state that the bot borrows from the web app (server.ts).
 export interface BotDeps {
   connectToMongo: () => Promise<any>;
@@ -202,15 +249,17 @@ async function renderBrowser(ctx: any, accId: string, folderId: string, pageToke
     if (accountsCount > 1) nav.push({ text: '🔄 Switch', callback_data: getCb('files_list', 'null', 'null') });
     buttons.push(nav);
 
-    const label = account.accountType === 'tgdrive' ? `📡 TG Drive: \`${account.channelId}\`` : `📧 *Account:* \`${account.email}\` (${account.accountType || 'google'})`;
+    const label = account.accountType === 'tgdrive'
+      ? `📡 TG Drive: \`${escapeTgCode(account.channelId)}\``
+      : `📧 *Account:* \`${escapeTgCode(account.email)}\` (${escapeTgMarkdown(account.accountType || 'google')})`;
     const safeWarning = channelWarning ? `\n${channelWarning.replace(/[_*`[\]]/g, '')}\n` : '';
-    const text    = `${label}\n📍 *Location:* \`${folderName}\`${safeWarning}\nSelect a file or folder:`;
+    const text    = `${label}\n📍 *Location:* \`${escapeTgCode(folderName)}\`${safeWarning}\nSelect a file or folder:`;
     const options = { parse_mode: 'Markdown' as const, reply_markup: { inline_keyboard: buttons } };
     if (isEdit) await ctx.editMessageText(text, options).catch(() => ctx.reply(text.replace(/[*`]/g, ''), { reply_markup: { inline_keyboard: buttons } }).catch(() => {}));
     else await ctx.reply(text, options).catch(() => ctx.reply(text.replace(/[*`]/g, ''), { reply_markup: { inline_keyboard: buttons } }).catch(() => {}));
   } catch (e: any) {
     console.error('RenderBrowser error:', e);
-    ctx.reply('❌ Error loading files: ' + e.message);
+    ctx.reply('❌ Could not load files for this drive.');
   }
 }
 
@@ -229,10 +278,10 @@ async function renderSettings(ctx: any, isEdit = false) {
     const defaultAcc = accounts.find((a: any) => a.isDefault);
     const backupAcc  = accounts.find((a: any) => a._id.toString() === user?.backupAccId);
     let text = `⚙️ *Settings & Account Management*\n\n`;
-    text += `👤 *User:* ${user?.username || 'Admin'}\n`;
-    text += `🌟 *Default Account:* ${defaultAcc ? `\`${defaultAcc.email || defaultAcc.channelId}\`` : '_None set_'}\n`;
+    text += `👤 *User:* ${escapeTgMarkdown(user?.username || 'Admin')}\n`;
+    text += `🌟 *Default Account:* ${defaultAcc ? `\`${escapeTgCode(defaultAcc.email || defaultAcc.channelId)}\`` : '_None set_'}\n`;
     text += `🛡️ *Backup Status:* ${user?.backupEnabled ? '✅ Enabled' : '❌ Disabled'}\n`;
-    text += `📂 *Backup Account:* ${backupAcc ? `\`${backupAcc.email || backupAcc.channelId}\`` : 'Not configured'}\n\n`;
+    text += `📂 *Backup Account:* ${backupAcc ? `\`${escapeTgCode(backupAcc.email || backupAcc.channelId)}\`` : 'Not configured'}\n\n`;
     const buttons: any[] = [[{ text: '🛡️ Backup Settings', callback_data: getCb('backup_settings', 'null', 'null') }]];
     if (user?.isAdmin) {
       buttons[0].push({ text: '🔧 Admin Panel', callback_data: getCb('admin_panel', 'null', 'null') });
@@ -245,7 +294,8 @@ async function renderSettings(ctx: any, isEdit = false) {
     if (isEdit) await ctx.editMessageText(text, options).catch(() => {});
     else await ctx.reply(text, options);
   } catch (e: any) {
-    ctx.reply('❌ Error loading settings: ' + e.message);
+    console.error('RenderSettings error:', e);
+    ctx.reply('❌ Error loading settings.');
   }
 }
 
@@ -291,11 +341,15 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
     if (isEdit) await ctx.editMessageText(text, options).catch(() => {});
     else await ctx.reply(text, options);
   } catch (e: any) {
-    ctx.reply('❌ Admin error: ' + e.message);
+    console.error('RenderAdminPanel error:', e);
+    ctx.reply('❌ Unable to load admin panel.');
   }
 }
 
   const botAuth = async (ctx: any, next: () => Promise<void>) => {
+    if (!isPrivateChat(ctx)) {
+      return ctx.reply('🔒 For privacy, Cloudyte account commands only work in a direct message with the bot.');
+    }
     const database = await connectToMongo();
     const user = await database.collection('users').findOne({ tgIds: String(ctx.from.id) });
     if (!user || user.isActive === false) {
@@ -317,12 +371,15 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
   ]).catch(console.error);
 
   bot.start(async (ctx) => {
+    if (!isPrivateChat(ctx)) {
+      return ctx.reply('👋 Message me in a private DM to log in or manage your Cloudyte drives.');
+    }
     const database = await connectToMongo();
     const user = await database.collection('users').findOne({ tgIds: String(ctx.from.id) });
     
     if (user) {
       return ctx.reply(
-        `Welcome back, *${user.username}*! ☁️\n\n` +
+        `Welcome back, *${escapeTgMarkdown(user.username)}*! ☁️\n\n` +
         `You are authenticated. What would you like to do?\n\n` +
         `🚀 *Quick Access:*\n` +
         `📂 /files - Browse drives\n` +
@@ -355,13 +412,29 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
   bot.command('settings', botAuth, async (ctx) => renderSettings(ctx));
 
   bot.command('register', async (ctx) => {
-    const parts = (ctx.message as any).text.trim().split(/\s+/);
     await ctx.deleteMessage().catch(() => {});
+    if (!isPrivateChat(ctx)) {
+      return ctx.reply('🔒 Security notice: Please run `/register` only in a private DM with the bot so your password is never exposed in a group chat.', { parse_mode: 'Markdown' });
+    }
+    const parts = (ctx.message as any).text.trim().split(/\s+/);
     if (parts.length < 3) return ctx.reply('🚀 *Cloudyte Registration*\n\nUsage: `/register <username> <password>`', { parse_mode: 'Markdown' });
+    const regLimit = checkBotRegisterRateLimit(String(ctx.from.id));
+    if (!regLimit.allowed) {
+      return ctx.reply(`⏳ Too many registration attempts. Try again in ${regLimit.retryAfterSec} seconds.`);
+    }
     const username = parts[1].trim();
     const password = parts[2];
-    if (!username || username.length < 2 || username.length > 64 || !password || password.length < 4 || password.length > 256) {
-      return ctx.reply('❌ Invalid username or password (min 4 chars for password).');
+    const passwordBytes = Buffer.byteLength(password || '', 'utf8');
+    if (
+      !username ||
+      username.length < 3 ||
+      username.length > 64 ||
+      /[\x00-\x1f\x7f]/.test(username) ||
+      !password ||
+      password.length < 8 ||
+      passwordBytes > 72
+    ) {
+      return ctx.reply('❌ Invalid username or password (username 3-64 chars, password 8-72 bytes).');
     }
     const database = await connectToMongo();
     
@@ -385,24 +458,30 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         createdAt: new Date(),
         createdVia: 'bot'
       });
-      ctx.reply(`✅ *Account Created!*\n\nYou are now logged in and linked as \`${username}\`.`, { parse_mode: 'Markdown' });
+      ctx.reply(`✅ *Account Created!*\n\nYou are now logged in and linked as \`${escapeTgCode(username)}\`.`, { parse_mode: 'Markdown' });
     } catch (err: any) {
       if (err.code === 11000) return ctx.reply('❌ Username already taken');
-      ctx.reply('❌ Registration failed: ' + err.message);
+      console.error('Bot registration error:', err);
+      ctx.reply('❌ Registration failed. Please try again later.');
     }
   });
 
   bot.command('login', async (ctx) => {
     const parts    = (ctx.message as any).text.trim().split(/\s+/);
+    if (parts.length >= 3 || !isPrivateChat(ctx)) {
+      await ctx.deleteMessage().catch(() => {});
+    }
+    if (!isPrivateChat(ctx)) {
+      return ctx.reply('🔒 Security notice: Please send `/login` only in a private DM with the bot so your credentials are never exposed in a group chat.', { parse_mode: 'Markdown' });
+    }
     const database = await connectToMongo();
     
     if (parts.length < 3) {
       const user = await database.collection('users').findOne({ tgIds: String(ctx.from.id) });
-      if (user && user.isActive !== false) return ctx.reply(`🔓 Authenticated as *${user.username}*!\n\nDashboard: ${process.env.APP_URL}`, { parse_mode: 'Markdown' });
+      if (user && user.isActive !== false) return ctx.reply(`🔓 Authenticated as *${escapeTgMarkdown(user.username)}*!\n\nDashboard: ${escapeTgMarkdown(process.env.APP_URL || '')}`, { parse_mode: 'Markdown' });
       return ctx.reply('🔐 *Cloudyte Login*\n\nUsage: `/login <username> <password>`', { parse_mode: 'Markdown' });
     }
 
-    await ctx.deleteMessage().catch(() => {});
     const username = parts[1].trim();
     const password = parts[2];
     const tgThrottleKey = `tg:${ctx.from.id}`;
@@ -429,10 +508,13 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
       { $addToSet: { tgIds: String(ctx.from.id) } }
     );
     
-    ctx.reply(`🔓 *Welcome Back!*\n\nYou are authenticated and linked as \`${user.username}\`.\n\nDashboard: ${process.env.APP_URL}`, { parse_mode: 'Markdown' });
+    ctx.reply(`🔓 *Welcome Back!*\n\nYou are authenticated and linked as \`${escapeTgCode(user.username)}\`.\n\nDashboard: ${escapeTgMarkdown(process.env.APP_URL || '')}`, { parse_mode: 'Markdown' });
   });
 
   bot.command('logout', async (ctx) => {
+    if (!isPrivateChat(ctx)) {
+      return ctx.reply('🔒 Please run `/logout` in a private DM with the bot.', { parse_mode: 'Markdown' });
+    }
     const database = await connectToMongo();
     const result   = await database.collection('users').updateOne(
       { tgIds: String(ctx.from.id) },
@@ -517,8 +599,11 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         buttons     = (r.data.files || []).map(f => [{ text: `📄 ${f.name}`, callback_data: getCb('info', defaultAcc._id.toString(), f.id!) }]);
       }
       if (!buttons.length) return ctx.reply('🔍 No files found.');
-      ctx.reply(`🔍 *Results for:* "${queryStr}"`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } });
-    } catch (e: any) { ctx.reply('Search failed: ' + e.message); }
+      ctx.reply(`🔍 *Results for:* "${escapeTgMarkdown(queryStr)}"`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } });
+    } catch (e: any) {
+      console.error('Bot search error:', e);
+      ctx.reply('❌ Search failed. Please try again.');
+    }
   });
 
   bot.command('upload', botAuth, async (ctx) => {
@@ -531,7 +616,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
     if (targetAcc) {
       botState[ctx.from.id] = { action: 'upload_file', data: { accId: targetAcc._id.toString(), folderId: 'root' } };
       const label = targetAcc.accountType === 'tgdrive' ? `TG Drive (${targetAcc.channelId})` : targetAcc.email;
-      ctx.reply(`📤 *Upload to:* \`${label}\`\n\nSend the file now:`, { parse_mode: 'Markdown' });
+      ctx.reply(`📤 *Upload to:* \`${escapeTgCode(label)}\`\n\nSend the file now:`, { parse_mode: 'Markdown' });
     } else {
       const buttons = accounts.map((acc: any) => ([{ text: `📤 ${acc.accountType === 'tgdrive' ? '📡 ' + acc.channelId : acc.email}`, callback_data: getCb('upload_prompt', acc._id.toString(), 'root') }]));
       ctx.reply('📂 *Select account to upload to:*', { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } });
@@ -550,16 +635,16 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         if (acc.accountType === 'tgdrive') {
           const [agg] = await database.collection('tg_files').aggregate([{ $match: { accountId: acc._id } }, { $group: { _id: null, total: { $sum: '$size' }, count: { $sum: 1 } } }]).toArray();
           const usedGB = ((agg?.total || 0) / (1024 ** 3)).toFixed(3);
-          message += `📡 *TG Drive* (${acc.channelId})\n📦 ${usedGB} GB (${agg?.count || 0} files)\n\n`;
+          message += `📡 *TG Drive* (${escapeTgMarkdown(acc.channelId)})\n📦 ${usedGB} GB (${agg?.count || 0} files)\n\n`;
         } else if (acc.accountType === 'onedrive') {
           const c = await getOneDriveClient(acc.tokens, acc._id.toString()); const d = await c.api('/me/drive').get();
-          message += `📁 *${acc.name || 'OneDrive'}* (OneDrive)\n☁️ ${(d.quota.used / (1024 ** 3)).toFixed(2)}GB / ${(d.quota.total / (1024 ** 3)).toFixed(2)}GB\n\n`;
+          message += `📁 *${escapeTgMarkdown(acc.name || 'OneDrive')}* (OneDrive)\n☁️ ${(d.quota.used / (1024 ** 3)).toFixed(2)}GB / ${(d.quota.total / (1024 ** 3)).toFixed(2)}GB\n\n`;
         } else {
           const drive = await getDriveClient(acc.tokens); const about = await drive.about.get({ fields: 'storageQuota' });
           const { usage, limit } = about.data.storageQuota!;
-          message += `📁 *${acc.name || acc.email}* (Google)\n☁️ ${(Number(usage) / (1024 ** 3)).toFixed(2)}GB / ${(Number(limit) / (1024 ** 3)).toFixed(2)}GB\n\n`;
+          message += `📁 *${escapeTgMarkdown(acc.name || acc.email)}* (Google)\n☁️ ${(Number(usage) / (1024 ** 3)).toFixed(2)}GB / ${(Number(limit) / (1024 ** 3)).toFixed(2)}GB\n\n`;
         }
-      } catch { message += `❌ *${acc.email || acc.channelId}*: Error\n\n`; }
+      } catch { message += `❌ *${escapeTgMarkdown(acc.email || acc.channelId)}*: Error\n\n`; }
     }
     ctx.replyWithMarkdown(message);
   });
@@ -612,7 +697,8 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           chatType = String((chatInfo as any).type || 'channel');
         } catch (e: any) {
           delete botState[ctx.from.id];
-          return ctx.reply(`❌ Cannot register channel/group: ${e.message}\n\nMake sure both you and the bot are admins.`);
+          const safeReason = isTgChannelAccessError(e) ? formatTgChannelError(e, rawChannelId) : 'Unable to verify channel or group admin permissions.';
+          return ctx.reply(`❌ Cannot register channel/group: ${safeReason}\n\nMake sure both you and the bot are admins.`);
         }
         const userId = await getUserIdByTg(ctx.from!.id, database);
         if (!userId) {
@@ -665,7 +751,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         const relinked = fr.modifiedCount + dr.modifiedCount;
         const extra = relinked > 0 ? `\n♻️ _${relinked} orphaned file(s) re-linked._` : '';
         const modeNote = isForum ? `\n🧵 Forum Mode: *Topics sync as folders*` : '';
-        ctx.reply(`✅ *TG Drive registered!*\n\n📛 Name: \`${driveName}\`\n📡 Chat: \`${channelId}\`${modeNote}${extra}\n\nUse /files to browse or /upload to add files.`, { parse_mode: 'Markdown' });
+        ctx.reply(`✅ *TG Drive registered!*\n\n📛 Name: \`${escapeTgCode(driveName)}\`\n📡 Chat: \`${escapeTgCode(channelId)}\`${modeNote}${extra}\n\nUse /files to browse or /upload to add files.`, { parse_mode: 'Markdown' });
         return;
       }
 
@@ -715,7 +801,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           await drive.files.update({ fileId: data.fileId, requestBody: { name: newName } });
         }
         invalidateDriveCache(data.accId);
-        ctx.reply(`✅ Renamed to: \`${newName}\``, { parse_mode: 'Markdown' });
+        ctx.reply(`✅ Renamed to: \`${escapeTgCode(newName)}\``, { parse_mode: 'Markdown' });
       } else if (action === 'mkdir_prompt' && account) {
         const folderName = ctx.message.text.trim();
         if (!isSafeBotFilename(folderName)) {
@@ -763,7 +849,8 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
       }
       delete botState[ctx.from.id];
     } catch (e: any) {
-      ctx.reply('❌ Action failed: ' + e.message);
+      console.error('Bot text handler error:', e);
+      ctx.reply('❌ Action failed. Please verify permissions and try again.');
       delete botState[ctx.from.id];
     }
   });
@@ -948,8 +1035,10 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
 
     try {
       // ── TG Drive: use copyMessage (zero bandwidth, instant, server-side) ──
+      const safeCodeFileName = escapeTgCode(fileName);
+      const safeCodeFolder = escapeTgCode(folderId || 'Root');
       if (account.accountType === 'tgdrive') {
-        await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined, `📡 *Syncing to TG Drive...*\n\n📄 \`${fileName}\`\n💾 ${sizeMB} MB`, { parse_mode: 'Markdown' }).catch(() => {});
+        await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined, `📡 *Syncing to TG Drive...*\n\n📄 \`${safeCodeFileName}\`\n💾 ${sizeMB} MB`, { parse_mode: 'Markdown' }).catch(() => {});
         const caption = folderId ? `F[${folderId}] | ${fileName}` : fileName;
         let targetThreadId: number | null = null;
         if (folderId) {
@@ -969,6 +1058,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         await database.collection('tg_files').insertOne({
           accountId: account._id,
           userId:    String(userId),
+          channelId: String(account.channelId || ''),
           messageId: copied.message_id,
           ...(targetThreadId ? { threadId: targetThreadId } : {}),
           shareId,
@@ -981,7 +1071,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           date:      Math.floor(Date.now() / 1000),
         });
         invalidateDriveCache(accId!);
-        await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined, `✅ *Saved to TG Drive!*\n\n📄 \`${fileName}\`\n📏 \`${sizeMB} MB\`\n📁 \`${folderId || 'Root'}\``, { parse_mode: 'Markdown' }).catch(() => {});
+        await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined, `✅ *Saved to TG Drive!*\n\n📄 \`${safeCodeFileName}\`\n📏 \`${sizeMB} MB\`\n📁 \`${safeCodeFolder}\``, { parse_mode: 'Markdown' }).catch(() => {});
         return;
       }
 
@@ -990,7 +1080,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
       try {
         // ── DOWNLOAD PHASE with progress ──────────────────────────────────
         await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-          `📥 *Downloading from Telegram...*\n\n📄 \`${fileName}\`\n💾 ${sizeMB} MB\n\n${renderProgressBar(0, 1)}\n_0.00 MB / ${sizeMB} MB_`,
+          `📥 *Downloading from Telegram...*\n\n📄 \`${safeCodeFileName}\`\n💾 ${sizeMB} MB\n\n${renderProgressBar(0, 1)}\n_0.00 MB / ${sizeMB} MB_`,
           { parse_mode: 'Markdown' }
         ).catch(() => {});
 
@@ -1006,7 +1096,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
             if (now - lastDlUpd > 2000) {
               lastDlUpd = now;
               bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-                `📥 *Downloading from Telegram...*\n\n📄 \`${fileName}\`\n\n${renderProgressBar(dlBytes, fileSize || 1)}\n_${(dlBytes / (1024 ** 2)).toFixed(2)} MB / ${sizeMB} MB_`,
+                `📥 *Downloading from Telegram...*\n\n📄 \`${safeCodeFileName}\`\n\n${renderProgressBar(dlBytes, fileSize || 1)}\n_${(dlBytes / (1024 ** 2)).toFixed(2)} MB / ${sizeMB} MB_`,
                 { parse_mode: 'Markdown' }
               ).catch(() => {});
             }
@@ -1033,7 +1123,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
               dlBytes += chunk.length;
               if (Date.now() - lastUpd > 2000) {
                 bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-                  `📥 *Downloading via MTProto...*\n\n📄 \`${fileName}\`\n\n${renderProgressBar(dlBytes, fileSize || 1)}\n_${(dlBytes / (1024 ** 2)).toFixed(2)} MB / ${sizeMB} MB_`,
+                  `📥 *Downloading via MTProto...*\n\n📄 \`${safeCodeFileName}\`\n\n${renderProgressBar(dlBytes, fileSize || 1)}\n_${(dlBytes / (1024 ** 2)).toFixed(2)} MB / ${sizeMB} MB_`,
                   { parse_mode: 'Markdown' }
                 ).catch(() => {});
                 lastUpd = Date.now();
@@ -1058,7 +1148,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           const now = Date.now();
           if (now - lastUpd2 > 2000) {
             bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-              `🚀 *Uploading to Cloud...*\n\n📄 \`${fileName}\`\n\n${renderProgressBar(uploadedBytes, totalBytes)}\n_${(uploadedBytes / (1024 ** 2)).toFixed(2)} MB / ${(totalBytes / (1024 ** 2)).toFixed(2)} MB_`,
+              `🚀 *Uploading to Cloud...*\n\n📄 \`${safeCodeFileName}\`\n\n${renderProgressBar(uploadedBytes, totalBytes)}\n_${(uploadedBytes / (1024 ** 2)).toFixed(2)} MB / ${(totalBytes / (1024 ** 2)).toFixed(2)} MB_`,
               { parse_mode: 'Markdown' }
             ).catch(() => {});
             lastUpd2 = now;
@@ -1066,7 +1156,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         };
 
         await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-          `🚀 *Uploading to Cloud...*\n\n📄 \`${fileName}\`\n\n${renderProgressBar(0, 1)}\n_0.00 MB / ${(totalBytes / (1024 ** 2)).toFixed(2)} MB_`,
+          `🚀 *Uploading to Cloud...*\n\n📄 \`${safeCodeFileName}\`\n\n${renderProgressBar(0, 1)}\n_0.00 MB / ${(totalBytes / (1024 ** 2)).toFixed(2)} MB_`,
           { parse_mode: 'Markdown' }
         ).catch(() => {});
 
@@ -1113,7 +1203,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           const backupAcc = await database.collection('accounts').findOne({ _id: new ObjectId(userDoc.backupAccId), userId });
           if (backupAcc) {
             await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-              `🛡️ *Mirroring to Backup Drive...*\n\n📧 \`${backupAcc.email || backupAcc.channelId}\``,
+              `🛡️ *Mirroring to Backup Drive...*\n\n📧 \`${escapeTgCode(backupAcc.email || backupAcc.channelId)}\``,
               { parse_mode: 'Markdown' }
             ).catch(() => {});
 
@@ -1122,7 +1212,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
               const copied  = await bot!.telegram.copyMessage(backupAcc.channelId, ctx.chat.id, ctx.message.message_id, { caption });
               const shareId = nanoid12();
               await database.collection('tg_files').insertOne({
-                accountId: backupAcc._id, userId: String(userId), messageId: copied.message_id, shareId,
+                accountId: backupAcc._id, userId: String(userId), channelId: String(backupAcc.channelId || ''), messageId: copied.message_id, shareId,
                 name: fileName, size: fileSize, mimeType,
                 folder: folderId || '', caption, isEncrypted: false, date: Math.floor(Date.now() / 1000),
               });
@@ -1163,7 +1253,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
         if (accId) invalidateDriveCache(accId);
         await bot!.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined,
-          `✅ *Saved to Cloud!*${userDoc?.backupEnabled ? ' *(+ Backup Mirror)*' : ''}\n\n📄 \`${fileName}\`\n📏 \`${sizeMB} MB\`\n📁 \`${folderId || 'Root'}\``,
+          `✅ *Saved to Cloud!*${userDoc?.backupEnabled ? ' *(+ Backup Mirror)*' : ''}\n\n📄 \`${safeCodeFileName}\`\n📏 \`${sizeMB} MB\`\n📁 \`${safeCodeFolder}\``,
           { parse_mode: 'Markdown' }
         ).catch(() => {});
       } catch (err: any) {
@@ -1255,10 +1345,10 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           }
         } catch (e: any) {
           console.error('Info fetch error:', e);
-          return ctx.answerCbQuery('❌ Error: ' + e.message);
+          return ctx.answerCbQuery('❌ Unable to fetch file details');
         }
 
-        const shareLink = shareId ? `${process.env.APP_URL}/s/${shareId}` : null;
+        const shareLink = shareId ? buildValidAppShareUrl(shareId) : null;
         const buttons: any[][] = [];
         if (!isEncrypted) {
           buttons.push([{ text: '📱 Send to Telegram', callback_data: getCb('send_to_tg', accId, id) }]);
@@ -1268,12 +1358,12 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         if (shareLink) buttons.unshift([{ text: '🔗 Share Link', url: shareLink }]);
         buttons.push([{ text: '⬅️ Back', callback_data: getCb('browse', accId, 'root') }]);
 
-        const safeName = name.replace(/_/g, '\\_').replace(/\*/g, '\\*');
-        const safeType = mimeType.replace(/_/g, '\\_').replace(/\*/g, '\\*');
+        const safeName = escapeTgMarkdown(name);
+        const safeType = escapeTgMarkdown(mimeType);
 
-        ctx.editMessageText(`📄 *File Details*${isEncrypted ? ' 🔒 _(E2EE)_' : ''}\n\n*Name:* ${safeName}\n*Size:* ${size}\n*Type:* ${safeType}`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } }).catch((err: any) => {
+        ctx.editMessageText(`📄 *File Details*${isEncrypted ? ' 🔒 _(E2EE)_' : ''}\n\n*Name:* ${safeName}\n*Size:* ${escapeTgMarkdown(size)}\n*Type:* ${safeType}`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } }).catch((err: any) => {
           console.error('Edit info error:', err);
-          ctx.reply(`📄 *File Details*\n\nName: ${name}\nSize: ${size}\nType: ${mimeType}`, { reply_markup: { inline_keyboard: buttons } });
+          ctx.reply(`📄 File Details\n\nName: ${name}\nSize: ${size}\nType: ${mimeType}`, { reply_markup: { inline_keyboard: buttons } });
         });
 
       } else if (action === 'send_to_tg') {
@@ -1331,7 +1421,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
             await stream.promises.pipeline(downloadStream, ws);
           }
           const tgc = await getTgClient();
-          await tgc.sendFile(String(ctx.chat.id), { file: tmpPath, caption: `✅ *${fileName}*`, forceDocument: true, attributes: [new Api.DocumentAttributeFilename({ fileName })] });
+          await tgc.sendFile(String(ctx.chat.id), { file: tmpPath, caption: `✅ ${fileName}`, forceDocument: true, attributes: [new Api.DocumentAttributeFilename({ fileName })] });
           bot!.telegram.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
         } catch (err: any) {
           await safeEditError(ctx, statusMsg.message_id, '❌ Failed:', err, account?.accountType === 'tgdrive' ? account.channelId : undefined);
@@ -1378,7 +1468,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
           [{ text: '🗑️ Delete Account', callback_data: getCb('rm_acc_confirm', accId, 'null') }],
           [{ text: '⬅️ Back', callback_data: getCb('settings_main', 'null', 'null') }],
         ];
-        ctx.editMessageText(`⚙️ *${label}*`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } });
+        ctx.editMessageText(`⚙️ *${escapeTgMarkdown(label)}*`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buttons } });
 
       } else if (action === 'mk_def') {
         await database.collection('accounts').updateMany({ userId }, { $set: { isDefault: false } });
@@ -1394,7 +1484,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
       } else if (action === 'rm_acc_confirm') {
         if (!account) throw new Error('Account not found');
         const label = account.accountType === 'tgdrive' ? `TG Drive (${account.channelId})` : account.email;
-        ctx.editMessageText(`⚠️ *Delete account* \`${label}\`?`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[{ text: '✅ Yes, Delete', callback_data: getCb('rm_acc', accId, 'null') }], [{ text: '❌ Cancel', callback_data: getCb('sett_acc', accId, 'null') }]] } });
+        ctx.editMessageText(`⚠️ *Delete account* \`${escapeTgCode(label)}\`?`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[{ text: '✅ Yes, Delete', callback_data: getCb('rm_acc', accId, 'null') }], [{ text: '❌ Cancel', callback_data: getCb('sett_acc', accId, 'null') }]] } });
 
       } else if (action === 'rm_acc') {
         await database.collection('accounts').deleteOne({ _id: new ObjectId(accId), userId });
@@ -1412,7 +1502,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         const accounts = await database.collection('accounts').find({ userId }).toArray();
         const backupAcc = accounts.find((a: any) => a._id.toString() === user?.backupAccId);
         const bLabel   = backupAcc ? (backupAcc.accountType === 'tgdrive' ? `TG Drive (${backupAcc.channelId})` : backupAcc.email) : 'None';
-        let text = `🛡️ *Backup Settings*\n\nStatus: ${user?.backupEnabled ? '✅ Enabled' : '❌ Disabled'}\nTarget: ${bLabel}`;
+        let text = `🛡️ *Backup Settings*\n\nStatus: ${user?.backupEnabled ? '✅ Enabled' : '❌ Disabled'}\nTarget: ${escapeTgMarkdown(bLabel)}`;
         const buttons = [
           [{ text: user?.backupEnabled ? '❌ Disable' : '✅ Enable', callback_data: getCb('toggle_backup', 'null', 'null') }],
           [{ text: '🎯 Set Backup Account', callback_data: getCb('pick_backup', 'null', 'null') }],
@@ -1459,7 +1549,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
       }
 
     } catch (e: any) {
-      ctx.answerCbQuery?.('Error: ' + e.message);
+      ctx.answerCbQuery?.('❌ Action failed');
       console.error('Callback error:', e);
     }
   });

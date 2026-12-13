@@ -3828,7 +3828,597 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     });
     assert.equal(unauth.status, 401);
   });
+
+  // ── 72. Audit Remediation Suite (CSRF/Host/PAT Confinement/Hashed Share PIN/Password Policy) ──
+  await t.test('72. Security audit fixes: Origin/Host spoofing guards, PAT confinement across summary/trash/archive/temp-drop/accounts, hashed share PIN, and password policy', async () => {
+    // 1. CSRF / Origin / X-Forwarded-Host spoofing guards on cookie-authenticated mutations
+    const spoofedForwardOrigin = await fetch(`${baseUrl}/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: {
+        Cookie: `cloudyte_session=${encodeURIComponent(token1)}`,
+        Host: 'localhost',
+        'X-Forwarded-Host': 'attacker.example',
+        'X-Forwarded-Proto': 'https',
+        Origin: 'https://attacker.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'ShouldNotCreate1', parentId: 'root' }),
+    });
+    assert.equal(spoofedForwardOrigin.status, 403);
+
+    const nullOriginRes = await fetch(`${baseUrl}/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: {
+        Cookie: `cloudyte_session=${encodeURIComponent(token1)}`,
+        Origin: 'null',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'ShouldNotCreateNull', parentId: 'root' }),
+    });
+    assert.equal(nullOriginRes.status, 403);
+
+    const crossRefererRes = await fetch(`${baseUrl}/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: {
+        Cookie: `cloudyte_session=${encodeURIComponent(token1)}`,
+        Referer: 'https://evil.example/phish.html',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'ShouldNotCreateReferer', parentId: 'root' }),
+    });
+    assert.equal(crossRefererRes.status, 403);
+
+    // 2. Host/X-Forwarded-Host spoofing must not poison generated download-ticket or share URLs
+    const sampleUpFd = new FormData();
+    sampleUpFd.append('file', new Blob([Buffer.from('Audit link payload', 'utf8')], { type: 'text/plain' }), 'audit-link-check.txt');
+    assert.equal((await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: sampleUpFd })).status, 200);
+    const linkFileDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, name: 'audit-link-check.txt' });
+    assert.ok(linkFileDoc);
+
+    const ticketSpoofRes = await apiFetch('/api/download-tickets', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Host': 'evil-phish.example',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ accountId: String(tgAccount1Id), fileId: String(linkFileDoc._id) }),
+    });
+    assert.equal(ticketSpoofRes.status, 201);
+    const ticketSpoofJson: any = await ticketSpoofRes.json();
+    assert.ok(!String(ticketSpoofJson.downloadUrl || '').includes('evil-phish.example'), 'downloadUrl must ignore untrusted X-Forwarded-Host');
+
+    // 3. Share PINs stored hashed (scrypt, no plaintext pin field) and verified via scrypt
+    const pinShareRes = await apiFetch('/api/share', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Host': 'evil-share.example',
+      },
+      body: JSON.stringify({
+        accountId: String(tgAccount1Id),
+        fileId: String(linkFileDoc._id),
+        pin: '4321',
+        allowDownload: true,
+      }),
+    });
+    assert.equal(pinShareRes.status, 200);
+    const pinShareJson: any = await pinShareRes.json();
+    assert.ok(!String(pinShareJson.shareUrl || '').includes('evil-share.example'));
+
+    const storedShareDoc = await mockDb.collection('shares').findOne({ shareId: pinShareJson.shareId });
+    assert.ok(storedShareDoc);
+    assert.equal(storedShareDoc.pin, undefined, 'Plaintext pin must never be persisted');
+    assert.ok(typeof storedShareDoc.pinHash === 'string' && storedShareDoc.pinHash.includes(':'), 'Hashed pinHash must be persisted');
+
+    const badUnlock = await fetch(`${baseUrl}/s/${pinShareJson.shareId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ pin: '0000' }),
+    });
+    assert.equal(badUnlock.status, 403);
+
+    const goodUnlock = await fetch(`${baseUrl}/s/${pinShareJson.shareId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ pin: '4321' }),
+    });
+    assert.equal(goodUnlock.status, 200);
+
+    // 4. Strong password length (>= 8 chars) and username length (>= 3 chars) on POST /api/register
+    const weakPassRes = await fetch(`${baseUrl}/api/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'weakuser', password: '123' }),
+    });
+    assert.equal(weakPassRes.status, 400);
+
+    const shortUserRes = await fetch(`${baseUrl}/api/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ab', password: 'StrongPassword123' }),
+    });
+    assert.equal(shortUserRes.status, 400);
+
+    // 5. Account & folder confinement across /api/storage/summary, /api/trash, /api/files, /api/archive, /api/temp-rooms, and interactive-only account linking
+    const secondAccId = new ObjectId();
+    await mockDb.collection('accounts').insertOne({
+      _id: secondAccId,
+      userId: user1Id,
+      accountType: 'tgdrive',
+      channelId: '-100666777888',
+      name: 'Secondary Hidden Vault',
+      email: 'Channel: -100666777888',
+      createdAt: new Date(),
+    });
+    const otherAccFile = await mockDb.collection('tg_files').insertOne({
+      accountId: secondAccId,
+      userId: user1Id,
+      messageId: 77701,
+      name: 'secret-in-other-account.txt',
+      size: 555,
+      folder: '',
+      trashed: true,
+      trashedAt: Math.floor(Date.now() / 1000),
+      date: Math.floor(Date.now() / 1000),
+    });
+    await mockDb.collection('tg_files').insertOne({
+      accountId: secondAccId,
+      userId: user1Id,
+      messageId: 77704,
+      name: 'active-in-other-account.txt',
+      size: 4444,
+      folder: '',
+      date: Math.floor(Date.now() / 1000),
+    });
+
+    // Folder inside tgAccount1Id outside confinement + file inside ConfinedZone
+    await mockDb.collection('tg_folders').insertOne({ accountId: tgAccount1Id, userId: user1Id, name: 'ConfinedZone', path: 'ConfinedZone', parent: '' });
+    const insideTrash = await mockDb.collection('tg_files').insertOne({
+      accountId: tgAccount1Id,
+      userId: user1Id,
+      messageId: 77702,
+      name: 'inside-trash.txt',
+      size: 111,
+      folder: 'ConfinedZone',
+      trashed: true,
+      trashedAt: Math.floor(Date.now() / 1000),
+      date: Math.floor(Date.now() / 1000),
+    });
+    const outsideTrash = await mockDb.collection('tg_files').insertOne({
+      accountId: tgAccount1Id,
+      userId: user1Id,
+      messageId: 77703,
+      name: 'outside-trash.txt',
+      size: 222,
+      folder: '',
+      trashed: true,
+      trashedAt: Math.floor(Date.now() / 1000),
+      date: Math.floor(Date.now() / 1000),
+    });
+
+    const confinedPatRes = await apiFetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Strictly Confined PAT',
+        scopes: ['read', 'write', 'delete', 'share'],
+        accountId: String(tgAccount1Id),
+        rootFolderId: 'ConfinedZone',
+        expiresInDays: 1,
+      }),
+    });
+    assert.equal(confinedPatRes.status, 201);
+    const confinedPat: any = await confinedPatRes.json();
+    const patHeaders = { Authorization: `Bearer ${confinedPat.token}` };
+
+    // Storage summary ?accountId=all only includes confined account (excludes secondAccId's 4444 bytes)
+    const singleAccSumRes = await apiFetch(`/api/storage/summary?accountId=${String(tgAccount1Id)}`);
+    assert.equal(singleAccSumRes.status, 200);
+    const singleAccSum: any = await singleAccSumRes.json();
+
+    const unconfinedAllRes = await apiFetch('/api/storage/summary?accountId=all');
+    assert.equal(unconfinedAllRes.status, 200);
+    const unconfinedAllSum: any = await unconfinedAllRes.json();
+    assert.ok(unconfinedAllSum.usedBytes >= singleAccSum.usedBytes + 4444);
+
+    const sumRes = await fetch(`${baseUrl}/api/storage/summary?accountId=all`, { headers: patHeaders });
+    assert.equal(sumRes.status, 200);
+    const sumJson: any = await sumRes.json();
+    assert.equal(sumJson.usedBytes, singleAccSum.usedBytes, 'Confined PAT summary must exclude other accounts');
+
+    // Trash ?accountId=all only lists inside-ConfinedZone items (excludes secondAccId and outsideTrash)
+    const trashRes = await fetch(`${baseUrl}/api/trash?accountId=all`, { headers: patHeaders });
+    assert.equal(trashRes.status, 200);
+    const trashItems: any[] = await trashRes.json();
+    const trashIds = trashItems.map((i) => String(i.id || i._id));
+    assert.ok(trashIds.includes(String(insideTrash.insertedId)));
+    assert.ok(!trashIds.includes(String(outsideTrash.insertedId)));
+    assert.ok(!trashIds.includes(String(otherAccFile.insertedId)));
+
+    // Confined PAT cannot empty wildcard trash
+    const emptyAllTrash = await fetch(`${baseUrl}/api/trash?accountId=all`, { method: 'DELETE', headers: patHeaders });
+    assert.equal(emptyAllTrash.status, 403);
+
+    // Confined PAT cannot trash/delete/move outside rootFolderId
+    const trashOutsideFile = await fetch(`${baseUrl}/api/files/${String(linkFileDoc._id)}?accountId=${String(tgAccount1Id)}`, {
+      method: 'DELETE',
+      headers: patHeaders,
+    });
+    assert.equal(trashOutsideFile.status, 403);
+
+    const moveOutsideFile = await fetch(`${baseUrl}/api/files/move`, {
+      method: 'POST',
+      headers: { ...patHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceAccountId: String(tgAccount1Id),
+        fileId: String(linkFileDoc._id),
+        targetAccountId: String(tgAccount1Id),
+        targetFolderId: 'ConfinedZone',
+      }),
+    });
+    assert.equal(moveOutsideFile.status, 403);
+
+    // Confined PAT cannot create archive zip-ticket for outside file
+    const zipOutsideTicket = await fetch(`${baseUrl}/api/archive/zip-ticket`, {
+      method: 'POST',
+      headers: { ...patHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: String(tgAccount1Id),
+        fileIds: [String(linkFileDoc._id)],
+      }),
+    });
+    assert.equal(zipOutsideTicket.status, 403);
+
+    // Confined PAT cannot bind Temp Room to root when confined to ConfinedZone
+    const tempBindOutside = await fetch(`${baseUrl}/api/temp-rooms`, {
+      method: 'POST',
+      headers: { ...patHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Bypass attempt',
+        targetAccountId: String(tgAccount1Id),
+      }),
+    });
+    assert.equal(tempBindOutside.status, 403);
+
+    // PATs cannot register or delete linked accounts (requires interactive session)
+    const patDelAcc = await fetch(`${baseUrl}/api/accounts/${String(tgAccount1Id)}`, {
+      method: 'DELETE',
+      headers: patHeaders,
+    });
+    assert.equal(patDelAcc.status, 403);
+
+    const patRegTg = await fetch(`${baseUrl}/api/tgdrive/register`, {
+      method: 'POST',
+      headers: { ...patHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channelId: '-100111222333', name: 'PAT Bypass' }),
+    });
+    assert.equal(patRegTg.status, 403);
+  });
+
+  await t.test('73. Second-pass security remediations: PAT confinement across all endpoints/MCP, OAuth nonce binding, CSRF desync/missing-origin, byte-bounded share resume, async Share PIN throttling, 72-byte password cap, pre-multer TempDrop guard', async () => {
+    // Prepare a file outside ConfinedZone and a file inside ConfinedZone
+    const outsideBuf = Buffer.from('Outside-Zone-Secret-Payload-0123456789abcdefghijklmnopqrstuvwxyz', 'utf8');
+    const outFd = new FormData();
+    outFd.append('file', new Blob([outsideBuf], { type: 'text/plain' }), 'outside-zone-secret.txt');
+    assert.equal((await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: outFd })).status, 200);
+    const outsideDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, name: 'outside-zone-secret.txt' });
+    assert.ok(outsideDoc);
+
+    const insideBuf = Buffer.from('Inside-Zone-Allowed-Payload-0123456789', 'utf8');
+    const inFd = new FormData();
+    inFd.append('folderId', 'ConfinedZone');
+    inFd.append('file', new Blob([insideBuf], { type: 'text/plain' }), 'inside-zone-ok.txt');
+    assert.equal((await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: inFd })).status, 200);
+    const insideDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, name: 'inside-zone-ok.txt' });
+    assert.ok(insideDoc);
+
+    // Issue a confined PAT (and verify token remains plain in api_tokens as requested)
+    const patCreateRes = await apiFetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Audit73 Confined PAT',
+        scopes: ['read', 'write', 'delete', 'share'],
+        accountId: String(tgAccount1Id),
+        rootFolderId: 'ConfinedZone',
+        expiresInDays: 1,
+      }),
+    });
+    assert.equal(patCreateRes.status, 201);
+    const patCreated: any = await patCreateRes.json();
+    const patHeaders = { Authorization: `Bearer ${patCreated.token}` };
+    const storedPatDoc = await mockDb.collection('api_tokens').findOne({ token: patCreated.token });
+    assert.ok(storedPatDoc, 'api_tokens.token must remain stored plain in DB');
+    const storedSessDoc = await mockDb.collection('sessions').findOne({ token: token1 });
+    assert.ok(storedSessDoc, 'sessions.token must remain stored plain in DB');
+
+    // 1. MCP create_share_link hashes PIN (pinHash, no plaintext pin) & ignores spoofed X-Forwarded-Host
+    const mcpShareRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        ...patHeaders,
+        'Content-Type': 'application/json',
+        'X-Forwarded-Host': 'evil-mcp.example',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7301,
+        method: 'tools/call',
+        params: {
+          name: 'create_share_link',
+          arguments: {
+            accountId: String(tgAccount1Id),
+            fileId: String(insideDoc._id),
+            pin: '9876',
+          },
+        },
+      }),
+    });
+    assert.equal(mcpShareRes.status, 200);
+    const mcpShareBody: any = await mcpShareRes.json();
+    const mcpShareText = String(mcpShareBody?.result?.content?.[0]?.text || '');
+    assert.ok(!mcpShareText.includes('evil-mcp.example'), 'MCP share URL must ignore spoofed X-Forwarded-Host');
+    const mcpSharePayload = JSON.parse(mcpShareText);
+    const mcpStoredShare = await mockDb.collection('shares').findOne({ shareId: mcpSharePayload.shareId });
+    assert.ok(mcpStoredShare);
+    assert.equal(mcpStoredShare.pin, undefined, 'MCP share must not persist plaintext pin');
+    assert.ok(typeof mcpStoredShare.pinHash === 'string' && mcpStoredShare.pinHash.startsWith('scrypt:'), 'MCP share must store scrypt pinHash');
+
+    // 2. PAT confinement across search, thumb, media-link, download-tickets, jobs, backups, export, share revoke, key-backup, MCP rename/delete
+    const searchRes = await fetch(`${baseUrl}/api/files?accountId=${String(tgAccount1Id)}&search=zone`, { headers: patHeaders });
+    assert.equal(searchRes.status, 200);
+    const searchFiles: any[] = await searchRes.json();
+    assert.ok(searchFiles.some((f) => f.name === 'inside-zone-ok.txt'));
+    assert.ok(!searchFiles.some((f) => f.name === 'outside-zone-secret.txt'), 'Search must not leak files outside rootFolderId');
+
+    assert.equal((await fetch(`${baseUrl}/api/thumb/${String(tgAccount1Id)}/${String(outsideDoc._id)}`, { headers: patHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/media-link/${String(tgAccount1Id)}/${String(outsideDoc._id)}`, { headers: patHeaders })).status, 403);
+
+    const dlTicketOutside = await fetch(`${baseUrl}/api/download-tickets`, {
+      method: 'POST',
+      headers: { ...patHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: String(tgAccount1Id), fileId: String(outsideDoc._id) }),
+    });
+    assert.equal(dlTicketOutside.status, 403);
+
+    // Other-account job hidden from confined PAT
+    const otherAccJobId = `job_other_${Date.now()}`;
+    await mockDb.collection('jobs').insertOne({
+      _id: otherAccJobId,
+      type: 'transfer',
+      status: 'failed',
+      stage: 'failed',
+      progressPct: 0,
+      payload: { userId: String(user1Id), sourceAccountId: String(new ObjectId()), targetAccountId: String(new ObjectId()) },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const jobsListRes = await fetch(`${baseUrl}/api/jobs`, { headers: patHeaders });
+    assert.equal(jobsListRes.status, 200);
+    const jobsList: any[] = await jobsListRes.json();
+    assert.ok(!jobsList.some((j) => String(j.id || j._id) === otherAccJobId));
+    assert.equal((await fetch(`${baseUrl}/api/jobs/${otherAccJobId}`, { headers: patHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/jobs/${otherAccJobId}/cancel`, { method: 'POST', headers: patHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/jobs/${otherAccJobId}/retry`, { method: 'POST', headers: patHeaders })).status, 403);
+
+    // Backups batch blocked for outside file
+    const backupOutsideRes = await fetch(`${baseUrl}/api/backups/batch`, {
+      method: 'POST',
+      headers: { ...patHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceAccountId: String(tgAccount1Id),
+        targetAccountId: String(tgAccount1Id),
+        targetFolderId: 'ConfinedZone',
+        fileIds: [String(outsideDoc._id)],
+      }),
+    });
+    assert.equal(backupOutsideRes.status, 403);
+
+    // TG Drive export blocked for folder-confined PAT
+    assert.equal((await fetch(`${baseUrl}/api/tgdrive/${String(tgAccount1Id)}/export`, { headers: patHeaders })).status, 403);
+
+    // Share created on outside file by interactive user cannot be revoked by confined PAT
+    const outShareRes = await apiFetch('/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: String(tgAccount1Id), fileId: String(outsideDoc._id), maxDownloads: 1 }),
+    });
+    assert.equal(outShareRes.status, 200);
+    const outShareJson: any = await outShareRes.json();
+    assert.equal((await fetch(`${baseUrl}/api/share/${outShareJson.shareId}`, { method: 'DELETE', headers: patHeaders })).status, 403);
+
+    // Key backup requires interactive session (blocked for PAT)
+    assert.equal((await fetch(`${baseUrl}/api/accounts/${String(tgAccount1Id)}/encryption/key-backup`, { headers: patHeaders })).status, 403);
+
+    // MCP rename_file & delete_file blocked on outside file
+    for (const toolCall of [
+      { name: 'rename_file', arguments: { accountId: String(tgAccount1Id), fileId: String(outsideDoc._id), newName: 'pwned.txt' } },
+      { name: 'delete_file', arguments: { accountId: String(tgAccount1Id), fileId: String(outsideDoc._id) } },
+    ]) {
+      const mcpDeny = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { ...patHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7302, method: 'tools/call', params: toolCall }),
+      });
+      const mcpDenyBody: any = await mcpDeny.json();
+      assert.ok(mcpDenyBody?.error || mcpDenyBody?.result?.isError, `MCP ${toolCall.name} must deny outside-confinement file`);
+    }
+
+    // 3. OAuth browser-nonce binding rejects callback without matching nonce cookie
+    const driveLinkRes = await apiFetch('/api/auth/drive-link');
+    assert.equal(driveLinkRes.status, 200);
+    const driveLinkJson: any = await driveLinkRes.json();
+    const stateParam = new URL(driveLinkJson.url).searchParams.get('state');
+    assert.ok(stateParam);
+    const oauthNoCookieRes = await fetch(`${baseUrl}/auth/google/callback?code=fake-code&state=${encodeURIComponent(stateParam!)}`);
+    assert.equal(oauthNoCookieRes.status, 403);
+
+    // 4. CSRF origin guard: missing Origin+Referer+Sec-Fetch-Site rejected on cookie auth; Authorization+Cookie desync rejected; Temp-Drop cookie cross-origin rejected
+    const missingOriginRes = await fetch(`${baseUrl}/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: {
+        Cookie: `cloudyte_session=${encodeURIComponent(token1)}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'ShouldBlockMissingOrigin', parentId: 'root' }),
+    });
+    assert.equal(missingOriginRes.status, 403);
+
+    const desyncRes = await fetch(`${baseUrl}/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'InvalidScheme bogus',
+        Cookie: `cloudyte_session=${encodeURIComponent(token1)}`,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'ShouldBlockDesync', parentId: 'root' }),
+    });
+    assert.ok(desyncRes.status === 401 || desyncRes.status === 403, `Expected 401/403 on Authorization+Cookie desync, got ${desyncRes.status}`);
+
+    const tdCrossOriginRes = await fetch(`${baseUrl}/api/temp-rooms/FAKECODE/upload`, {
+      method: 'POST',
+      headers: {
+        Cookie: 'cloudyte_td_own_FAKECODE=dummy',
+        Origin: 'https://evil.example',
+      },
+    });
+    assert.equal(tdCrossOriginRes.status, 403);
+
+    // 5. Pre-multer Temp-Drop upload rejects nonexistent room without writing temp files
+    const preMulterFd = new FormData();
+    preMulterFd.append('file', new Blob([Buffer.from('junk', 'utf8')], { type: 'text/plain' }), 'junk.txt');
+    const preMulterRes = await fetch(`${baseUrl}/api/temp-rooms/NO_SUCH_ROOM_99/upload`, {
+      method: 'POST',
+      body: preMulterFd,
+    });
+    assert.equal(preMulterRes.status, 404);
+
+    // 6. Byte-budgeted share resume: maxDownloads=1 allows 2-part range download but blocks replay beyond totalSize
+    const part1 = await fetch(`${baseUrl}/api/public/download/${outShareJson.shareId}`, {
+      headers: { Range: 'bytes=0-19' },
+    });
+    assert.equal(part1.status, 206);
+    const b1 = Buffer.from(await part1.arrayBuffer());
+    assert.equal(b1.length, 20);
+
+    const part2 = await fetch(`${baseUrl}/api/public/download/${outShareJson.shareId}`, {
+      headers: { Range: 'bytes=20-' },
+    });
+    assert.equal(part2.status, 206);
+    const b2 = Buffer.from(await part2.arrayBuffer());
+    assert.equal(Buffer.compare(Buffer.concat([b1, b2]), outsideBuf), 0);
+
+    const replayPart = await fetch(`${baseUrl}/api/public/download/${outShareJson.shareId}`, {
+      headers: { Range: 'bytes=1-' },
+    });
+    assert.equal(replayPart.status, 410, 'Replaying Range: bytes=1- after completing file must be blocked (410)');
+
+    // 7. POST /api/register rejects >72-byte UTF-8 password
+    const over72Res = await fetch(`${baseUrl}/api/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'over72user', password: 'A'.repeat(73) }),
+    });
+    assert.equal(over72Res.status, 400);
+
+    // 8. Share PIN throttling locks out after 10 wrong PIN attempts (429)
+    for (let i = 0; i < 10; i++) {
+      const wrongPin = await fetch(`${baseUrl}/s/${mcpSharePayload.shareId}/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ pin: '0000' }),
+      });
+      assert.equal(wrongPin.status, 403);
+    }
+    const throttledPin = await fetch(`${baseUrl}/s/${mcpSharePayload.shareId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ pin: '9876' }),
+    });
+    assert.equal(throttledPin.status, 429);
+  });
+
+  await t.test('74. drives:manage PAT scope allows unconfined PAT to register/unlink TG Drive and fetch OAuth link while keeping confined PATs and token/admin routes blocked', async () => {
+    // 1. Confined PAT cannot be created with drives:manage scope
+    const confinedCreate = await apiFetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Confined Drive Manage Attempt',
+        scopes: ['read', 'drives:manage'],
+        accountId: String(tgAccount1Id),
+      }),
+    });
+    assert.equal(confinedCreate.status, 400);
+
+    // 2. Unconfined PAT with drives:manage scope is created cleanly
+    const managePatRes = await apiFetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Drive Manager PAT',
+        scopes: ['read', 'drives:manage'],
+        expiresInDays: 1,
+      }),
+    });
+    assert.equal(managePatRes.status, 201);
+    const managePat: any = await managePatRes.json();
+    assert.ok(Array.isArray(managePat.scopes) && managePat.scopes.includes('drives:manage'));
+    const manageHeaders = { Authorization: `Bearer ${managePat.token}` };
+
+    // 3. Link Telegram user ID on user1 & inject mock Bot API to register a new TG Drive via PAT
+    await mockDb.collection('users').updateOne({ _id: user1Id }, { $set: { tgIds: ['999000111'] } });
+    setTestDependencies({
+      bot: {
+        telegram: {
+          getMe: async () => ({ id: 777000, username: 'cloudyte_test_bot' }),
+          getChat: async () => ({ id: -100999888777, type: 'supergroup', is_forum: true }),
+          getChatAdministrators: async () => [
+            { user: { id: 777000 }, status: 'administrator' },
+            { user: { id: 999000111 }, status: 'creator' },
+          ],
+        },
+      },
+    });
+
+    try {
+      const regRes = await fetch(`${baseUrl}/api/tgdrive/register`, {
+        method: 'POST',
+        headers: { ...manageHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channelId: '-100999888777', driveName: 'PAT Registered TG Drive' }),
+      });
+      assert.equal(regRes.status, 200);
+      const regJson: any = await regRes.json();
+      assert.equal(regJson.success, true);
+      assert.equal(regJson.channelId, '-100999888777');
+      assert.equal(regJson.isForum, true);
+      assert.ok(regJson.id);
+
+      // OAuth link URL generation is allowed with drives:manage PAT
+      const oauthUrlRes = await fetch(`${baseUrl}/api/auth/drive-link`, { headers: manageHeaders });
+      assert.equal(oauthUrlRes.status, 200);
+      const oauthUrlJson: any = await oauthUrlRes.json();
+      assert.ok(typeof oauthUrlJson.url === 'string' && oauthUrlJson.url.includes('accounts.google.com'));
+
+      // Unlinking the newly created TG Drive via PAT succeeds
+      const delRes = await fetch(`${baseUrl}/api/accounts/${encodeURIComponent(regJson.id)}`, {
+        method: 'DELETE',
+        headers: manageHeaders,
+      });
+      assert.equal(delRes.status, 200);
+
+      // Interactive-only privilege routes remain strictly blocked even with drives:manage
+      assert.equal((await fetch(`${baseUrl}/api/tokens`, { headers: manageHeaders })).status, 403);
+      assert.equal((await fetch(`${baseUrl}/api/sessions`, { headers: manageHeaders })).status, 403);
+      assert.equal((await fetch(`${baseUrl}/api/accounts/${String(tgAccount1Id)}/encryption/key-backup`, { headers: manageHeaders })).status, 403);
+    } finally {
+      setTestDependencies({ bot: null });
+    }
+  });
 });
+
 
 
 

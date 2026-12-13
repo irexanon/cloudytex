@@ -9,3 +9,5 @@ data
 *.backup
 *.log
 .DS_Store
+*.keystore
+debug.keystore

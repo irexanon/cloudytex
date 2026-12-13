@@ -31,9 +31,11 @@ import {
   invalidateDriveCache,
   nanoid,
   generateShareId,
+  hashSharePin,
   isFolderWithinConfinement,
   escapeRegex,
   requireAuth,
+  resolvePublicBaseUrl,
 } from './core.ts';
 
 import {
@@ -42,6 +44,7 @@ import {
   getOneDriveClient,
   resolveAuthorizedAccount,
   resolveFileMetadataForAccount,
+  isItemWithinConfinement,
   normaliseTgFile,
   getAccountQuota,
   computeSingleAccountStorageSummary,
@@ -94,14 +97,17 @@ function resolveConfinedFolderId(req: any, requestedFolderId?: string | null): {
   if (!folderCheck.ok) {
     return { ok: false, folderId: 'root', error: folderCheck.error.message };
   }
-  const confinedRoot = req.tokenConfinement?.rootFolderId ? String(req.tokenConfinement.rootFolderId) : '';
-  const cleanRequested = folderCheck.folderId === 'root' ? '' : folderCheck.folderId;
+  const confinedRoot = req.tokenConfinement?.rootFolderId ? String(req.tokenConfinement.rootFolderId).trim().replace(/^\/+|\/+$/g, '') : '';
+  const cleanRequested = folderCheck.folderId === 'root' ? '' : String(folderCheck.folderId || '').trim().replace(/^\/+|\/+$/g, '');
 
-  if (confinedRoot) {
+  if (confinedRoot && confinedRoot !== 'root') {
     if (!cleanRequested) {
       return { ok: true, folderId: confinedRoot };
     }
-    if (cleanRequested !== confinedRoot && !cleanRequested.startsWith(`${confinedRoot}/`)) {
+    if (cleanRequested === 'root') {
+      return { ok: false, folderId: confinedRoot, error: `Token is confined to root folder '${confinedRoot}'` };
+    }
+    if (cleanRequested.includes('/') && cleanRequested !== confinedRoot && !cleanRequested.startsWith(`${confinedRoot}/`)) {
       return { ok: false, folderId: confinedRoot, error: `Token is confined to root folder '${confinedRoot}'` };
     }
     return { ok: true, folderId: cleanRequested };
@@ -184,6 +190,10 @@ async function executeListFiles(req: any, database: any, args: { accountId: stri
   const { account, accessDenied } = await resolveAuthorizedAccount(database, args.accountId, req.userId, req.isAdmin);
   if (accessDenied) throw Object.assign(new Error('Access denied to this account'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
   if (!account) throw Object.assign(new Error('Account not found'), { status: 404, code: STANDARD_ERROR_CODES.NOT_FOUND });
+
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: folderResolution.folderId }))) {
+    throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  }
 
   const limit = Math.min(200, Math.max(1, Number(args.limit) || 100));
   const search = typeof args.search === 'string' ? args.search.trim() : '';
@@ -316,6 +326,10 @@ async function executeCreateFolder(
   if (accessDenied) throw Object.assign(new Error('Access denied to this account'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
   if (!account) throw Object.assign(new Error('Account not found'), { status: 404, code: STANDARD_ERROR_CODES.NOT_FOUND });
 
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: folderResolution.folderId }))) {
+    throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  }
+
   const name = args.name.trim();
   if (account.accountType === 'tgdrive') {
     const parentPath = folderResolution.folderId === 'root' ? '' : folderResolution.folderId;
@@ -395,12 +409,10 @@ async function executeMoveOrCopySingleFile(
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, sourceAccount, fileId, req.userId, req.isAdmin);
   if (fileDenied) throw Object.assign(new Error('Access denied to this file'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
 
-  // If confined to rootFolderId on TG Drive, ensure source file is inside confined rootFolderId
-  if (req.tokenConfinement?.rootFolderId && sourceAccount.accountType === 'tgdrive' && meta) {
-    const confinedRoot = String(req.tokenConfinement.rootFolderId);
-    const curFolder = String(meta.folder || '');
-    if (curFolder !== confinedRoot && !curFolder.startsWith(`${confinedRoot}/`)) {
-      throw Object.assign(new Error(`Source file is outside confined root folder '${confinedRoot}'`), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  // Enforce provider-aware rootFolderId confinement on both source item and target folder
+  if (req.tokenConfinement?.rootFolderId) {
+    if (!(await isItemWithinConfinement(req, database, sourceAccount, { fileId, meta }))) {
+      throw Object.assign(new Error('Source file is outside confined root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
     }
   }
 
@@ -408,6 +420,9 @@ async function executeMoveOrCopySingleFile(
     const { account: targetAccount, accessDenied: targetDenied } = await resolveAuthorizedAccount(database, targetAccId, req.userId, req.isAdmin);
     if (targetDenied) throw Object.assign(new Error('Access denied to target account'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
     if (!targetAccount) throw Object.assign(new Error('Target account not found'), { status: 404, code: STANDARD_ERROR_CODES.NOT_FOUND });
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, targetAccount, { folderId: folderResolution.folderId }))) {
+      throw Object.assign(new Error('Target folder is outside confined root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+    }
 
     await providerLimit(`transfer:${sourceAccId}:${targetAccId}`, 1)(() =>
       crossAccountTransfer(sourceAccId, fileId, targetAccId, folderResolution.folderId, req.userId, !!req.isAdmin, database, args.isMove)
@@ -415,6 +430,10 @@ async function executeMoveOrCopySingleFile(
     invalidateDriveCache(sourceAccId);
     invalidateDriveCache(targetAccId);
     return { success: true, fileId, sourceAccountId: sourceAccId, targetAccountId: targetAccId, targetFolderId: folderResolution.folderId };
+  }
+
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, sourceAccount, { folderId: folderResolution.folderId }))) {
+    throw Object.assign(new Error('Target folder is outside confined root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
   }
 
   if (sourceAccount.accountType === 'tgdrive') {
@@ -497,6 +516,9 @@ async function executeRenameFile(
 
   const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, args.fileId, req.userId, req.isAdmin);
   if (fileDenied) throw Object.assign(new Error('Access denied to this file'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId: args.fileId, meta }))) {
+    throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  }
   if (meta?.isEncrypted) throw Object.assign(new Error('Renaming encrypted files via AI tools is blocked to preserve metadata integrity'), { status: 409, code: STANDARD_ERROR_CODES.CONFLICT });
 
   if (account.accountType === 'tgdrive') {
@@ -546,6 +568,9 @@ async function executeUploadFromTempFile(
     const { account, accessDenied } = await resolveAuthorizedAccount(database, args.accountId, req.userId, req.isAdmin);
     if (accessDenied) throw Object.assign(new Error('Access denied to this account'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
     if (!account) throw Object.assign(new Error('Account not found'), { status: 404, code: STANDARD_ERROR_CODES.NOT_FOUND });
+    if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { folderId: folderResolution.folderId }))) {
+      throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+    }
 
     const validation = validateUploadRequest({
       fileName: args.fileName,
@@ -620,6 +645,10 @@ async function executeDeleteFile(
   if (accessDenied) throw Object.assign(new Error('Access denied to this account'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
   if (!account) throw Object.assign(new Error('Account not found'), { status: 404, code: STANDARD_ERROR_CODES.NOT_FOUND });
 
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId: args.fileId }))) {
+    throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  }
+
   if (args.permanent) {
     await permanentlyDeleteSingleFile(database, account, args.fileId, req.userId, !!req.isAdmin);
     invalidateDriveCache(args.accountId);
@@ -662,18 +691,17 @@ async function executeCreateShareLink(
     throw Object.assign(new Error('Encrypted file sharing is not supported'), { status: 409, code: 'ENCRYPTED_SHARE_UNSUPPORTED' });
   }
 
-  const envBase = (process.env.APP_URL || '').replace(/\/$/, '');
-  const reqHost = req.get?.('host');
-  const shareBase = envBase || (reqHost ? `${req.protocol}://${reqHost}` : '');
+  const shareBase = resolvePublicBaseUrl(req);
 
   const expiresAt = Number.isFinite(Number(args.expiresInHours)) && Number(args.expiresInHours) > 0
     ? new Date(Date.now() + Number(args.expiresInHours) * 3600 * 1000)
     : null;
   const cleanMaxDownloads = Number.isFinite(Number(args.maxDownloads)) && Number(args.maxDownloads) > 0 ? Math.floor(Number(args.maxDownloads)) : null;
   const cleanPin = typeof args.pin === 'string' && args.pin.trim() ? args.pin.trim().slice(0, 32) : null;
+  const cleanPinHash = cleanPin ? await hashSharePin(cleanPin) : null;
   const allowDownload = args.allowDownload === undefined ? true : Boolean(args.allowDownload);
 
-  if (account.accountType === 'tgdrive' && meta && !isFolderWithinConfinement(req, meta.folder)) {
+  if (req.tokenConfinement?.rootFolderId && !(await isItemWithinConfinement(req, database, account, { fileId: args.fileId, meta }))) {
     throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
   }
 
@@ -694,9 +722,10 @@ async function executeCreateShareLink(
           allowDownload,
           expiresAt,
           maxDownloads: cleanMaxDownloads,
-          pin: cleanPin,
+          pinHash: cleanPinHash,
           updatedAt: new Date(),
         },
+        $unset: { pin: '' },
         $setOnInsert: { downloadCount: 0, createdAt: new Date().toISOString() },
       },
       { upsert: true }
@@ -714,7 +743,7 @@ async function executeCreateShareLink(
       expiresAt,
       maxDownloads: cleanMaxDownloads,
       downloadCount: 0,
-      pin: cleanPin,
+      pinHash: cleanPinHash,
       createdAt: new Date().toISOString(),
     });
   }
@@ -931,6 +960,36 @@ function buildOpenApiSpec(baseUrl: string) {
           operationId: 'listDrives',
           summary: 'List connected cloud drives',
           responses: { '200': { description: 'Array of connected drives with IDs, types, and quota usage.' } },
+        },
+      },
+      '/api/accounts/{id}': {
+        delete: {
+          operationId: 'unlinkDrive',
+          summary: 'Disconnect a cloud drive (requires drives:manage scope)',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Drive disconnected.' } },
+        },
+      },
+      '/api/tgdrive/register': {
+        post: {
+          operationId: 'registerTgDrive',
+          summary: 'Register a Telegram channel or group as a TG Drive (requires drives:manage scope)',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['channelId'],
+                  properties: {
+                    channelId: { type: 'string' },
+                    driveName: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Telegram Drive linked.' } },
         },
       },
       '/api/storage/summary': {
@@ -1165,9 +1224,7 @@ export function registerAiBridgeRoutes(app: any, deps: AiBridgeDeps) {
 
   // 1. OpenAPI Schema Discovery
   app.get('/api/openapi.json', (req: any, res: any) => {
-    const envBase = (process.env.APP_URL || '').replace(/\/$/, '');
-    const reqHost = req.get?.('host');
-    const baseUrl = envBase || (reqHost ? `${req.protocol}://${reqHost}` : 'http://localhost:3000');
+    const baseUrl = resolvePublicBaseUrl(req) || 'http://localhost:3000';
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildOpenApiSpec(baseUrl));
   });
