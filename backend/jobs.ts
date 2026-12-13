@@ -32,6 +32,7 @@ import {
   buildThumbPath,
   recordAuditEvent,
   nanoid,
+  getRuntimeConfigNumber,
 } from './core.ts';
 
 import {
@@ -1707,7 +1708,7 @@ function publicJob(job: any) {
   };
 }
 
-const MAX_CONCURRENT_JOBS = Math.max(1, Number(process.env.MAX_CONCURRENT_JOBS || 3));
+const MAX_CONCURRENT_JOBS = Math.max(1, getRuntimeConfigNumber('MAX_CONCURRENT_JOBS', 3));
 let activeJobWorkers = 0;
 const SUPPORTED_JOB_TYPES: QueueJobType[] = [
   'cross_account_transfer',

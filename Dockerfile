@@ -47,8 +47,8 @@ COPY --from=builder /app/node_modules ./node_modules
 # Copy built frontend
 COPY --from=builder /app/dist ./dist
 
-# Copy backend and CLI files
-COPY server.ts ./
+# Copy backend, config defaults, and CLI files
+COPY server.ts config.json ./
 COPY backend ./backend
 COPY cli ./cli
 

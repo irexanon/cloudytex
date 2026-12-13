@@ -1339,8 +1339,10 @@ Expiring temporary share & collect spaces supporting either server temp-disk sto
 - Downloads the zero-dependency Node.js 18+ CLI (`cli/cloudyte.mjs`).
 - Refuses to send credentials over cleartext `http://` to non-localhost hosts unless `--insecure` is explicitly passed.
 
-### 13.4 Production Security Environment Requirements
+### 13.4 Configuration & Production Security Requirements
+- **`config.json` + `.env` Precedence**: Non-secret operational defaults (timeouts, upload/download limits, rate limits, `TRUST_PROXY`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, `ALLOW_IFRAME_EMBED`) live in `config.json`. Any key in `config.json` can be overridden by setting the matching environment variable in `.env` or your hosting platform (`process.env` always wins).
 - **`MEDIA_SIGNING_SECRET`**: **Required when `NODE_ENV=production`** (server refuses to start if unset; ephemeral CSPRNG secret used in development).
+- **`TRUST_PROXY`**: Set to `"true"` (in `.env` or `config.json`) when running behind Nginx, Traefik, Coolify, or Cloudflare so `express-rate-limit` and HTTPS cookie/CSRF checks see real client IPs and protocols.
 - **`APP_URL` / `ALLOWED_HOSTS` / `ALLOWED_ORIGINS`**: Configure `APP_URL` (or comma-separated `ALLOWED_HOSTS` / `ALLOWED_ORIGINS`) in production so generated share and download links use trusted public hostnames instead of falling back to relative paths.
 - **`ADMIN_USERNAME` / `ADMIN_PASSWORD`**: Must be explicitly configured to enable Admin Basic Auth (default `admin:password` is disabled outside test mode).
 - **`ALLOW_IFRAME_EMBED`**: Set to `"true"` only if embedding Cloudyte inside a trusted iframe (defaults to strict `X-Frame-Options: DENY` and `frame-ancestors 'none'` in production).

@@ -203,37 +203,32 @@ You can enable **any combination** of the following storage providers:
 
 ---
 
-## ⚙️ Full Environment Variables Reference
+## ⚙️ Configuration (`config.json` + `.env`)
 
-| Variable | Required | Default | Description |
+Cloudyte keeps `.env` minimal for **secrets & deployment settings**, while non-secret tuning defaults (limits, timeouts, directories, rate limits) live in **`config.json`**. Any key in `config.json` can be overridden in `.env` or your hosting environment (`process.env` always takes precedence).
+
+| Variable | Where | Default | Description |
 | :--- | :---: | :---: | :--- |
-| `MONGODB_URI` | ✅ | — | MongoDB connection string |
-| `APP_URL` | ✅ | `http://localhost:3000` | Public base URL used for OAuth callbacks & share links |
-| `ADMIN_USERNAME` | ✅ | — | Root administrator username |
-| `ADMIN_PASSWORD` | ✅ | — | Root administrator password |
-| `MICROSOFT_CLIENT_ID` | Optional | — | Azure App Client ID for OneDrive linking |
-| `MICROSOFT_CLIENT_SECRET` | Optional | — | Azure App Client Secret for OneDrive linking |
-| `GOOGLE_CLIENT_ID` | Optional | — | Google Cloud OAuth Client ID for Google Drive |
-| `GOOGLE_CLIENT_SECRET` | Optional | — | Google Cloud OAuth Client Secret for Google Drive |
-| `TELEGRAM_BOT_TOKEN` | Optional | — | Bot token from `@BotFather` |
-| `TELEGRAM_API_ID` | Optional | — | Telegram MTProto API ID from `my.telegram.org` |
-| `TELEGRAM_API_HASH` | Optional | — | Telegram MTProto API Hash from `my.telegram.org` |
-| `MEDIA_SIGNING_SECRET` | ✅ (Prod) | Random (Dev) | HMAC secret for signing `/api/media-link` URLs (required when `NODE_ENV=production`) |
-| `ALLOWED_ORIGINS` | Optional | Same-Origin | Comma-separated allowed Origins for CSRF/CORS protection |
-| `ALLOW_IFRAME_EMBED` | Optional | `false` | Set to `true` to allow iframe embedding in production (defaults to `X-Frame-Options: DENY`) |
-| `LOGIN_MAX_ATTEMPTS` | Optional | `5` | Failed login attempts before temporary lockout |
-| `LOGIN_WINDOW_MS` | Optional | `900000` (15m) | Window for counting failed login attempts |
-| `LOGIN_LOCKOUT_MS` | Optional | `900000` (15m) | Lockout duration after exceeding `LOGIN_MAX_ATTEMPTS` |
-| `TEMP_DIR` | Optional | `/tmp/cloudyte-temp` | Dedicated staging directory for uploads & transfers |
-| `THUMB_DIR` | Optional | `/tmp/cloudyte-thumbs` | Disk cache directory for generated thumbnails |
-| `MIN_TEMP_FREE_BYTES` | Optional | `536870912` (512MB) | Minimum free disk space required to accept new uploads |
-| `MAX_CONCURRENT_JOBS` | Optional | `3` | Parallel background worker concurrency |
-| `MAX_GLOBAL_CONCURRENT_UPLOADS` | Optional | `10` | Server-wide concurrent upload cap |
-| `MAX_CONCURRENT_UPLOADS_PER_USER`| Optional | `3` | Per-user concurrent upload cap |
-| `MAX_DAILY_UPLOAD_BYTES_PER_USER`| Optional | `10737418240` (10GB)| Per-user daily upload quota |
-| `MAX_CONCURRENT_DOWNLOADS_PER_USER`| Optional | `6` | Per-user concurrent download stream cap |
-| `DOWNLOAD_IDLE_TIMEOUT_MS` | Optional | `60000` (60s) | Timeout for stalled download streams |
-| `PROVIDER_API_TIMEOUT_MS` | Optional | `30000` (30s) | Timeout for upstream Google / OneDrive / Telegram calls |
+| `MONGODB_URI` | `.env` (Required) | `mongodb://localhost:27017` | MongoDB connection string |
+| `APP_URL` | `.env` (Required) | `http://localhost:3000` | Public base URL used for OAuth callbacks & share links |
+| `TRUST_PROXY` | `.env` / `config.json` | `false` | Set `true` behind Nginx, Traefik, Coolify, or Cloudflare |
+| `ADMIN_USERNAME` | `.env` (Required) | — | Root administrator username |
+| `ADMIN_PASSWORD` | `.env` (Required) | — | Root administrator password |
+| `MEDIA_SIGNING_SECRET` | `.env` (Prod Req.) | Random (Dev) | HMAC secret for signing `/api/media-link` URLs (required when `NODE_ENV=production`) |
+| `MICROSOFT_CLIENT_ID` / `_SECRET` | `.env` (Optional) | — | Azure App credentials for OneDrive linking |
+| `GOOGLE_CLIENT_ID` / `_SECRET` | `.env` (Optional) | — | Google Cloud OAuth credentials for Google Drive |
+| `TELEGRAM_BOT_TOKEN` | `.env` (Optional) | — | Bot token from `@BotFather` |
+| `TELEGRAM_API_ID` / `_HASH` | `.env` (Optional) | — | Telegram MTProto credentials from `my.telegram.org` |
+| `ALLOWED_ORIGINS` / `ALLOWED_HOSTS` | `config.json` / `.env` | Same-Origin | Comma-separated allowed Origins/Hosts for CSRF/CORS & link generation |
+| `ALLOW_IFRAME_EMBED` | `config.json` / `.env` | `false` | Set `true` to allow iframe embedding in production |
+| `LOGIN_MAX_ATTEMPTS` / `_WINDOW_MS` / `_LOCKOUT_MS` | `config.json` / `.env` | `8` / `15m` / `15m` | Login brute-force throttling and lockout settings |
+| `TEMP_DIR` / `THUMB_DIR` | `config.json` / `.env` | OS tmpdir | Staging & thumbnail disk cache directories |
+| `MIN_TEMP_FREE_BYTES` | `config.json` / `.env` | `5368709120` (5GB) | Minimum free disk space required to accept new uploads |
+| `MAX_CONCURRENT_JOBS` | `config.json` / `.env` | `3` | Parallel background worker concurrency |
+| `MAX_GLOBAL_CONCURRENT_UPLOADS` / `_PER_USER` | `config.json` / `.env` | `25` / `5` | Server-wide and per-user concurrent upload caps |
+| `MAX_DAILY_UPLOAD_BYTES_PER_USER` | `config.json` / `.env` | `21474836480` (20GB)| Per-user daily upload quota |
+| `MAX_CONCURRENT_DOWNLOADS_PER_USER` | `config.json` / `.env` | `10` | Per-user concurrent download stream cap |
+| `DOWNLOAD_IDLE_TIMEOUT_MS` / `PROVIDER_API_TIMEOUT_MS` | `config.json` / `.env` | `60000` / `30000` | Stalled stream and upstream API timeouts |
 
 ---
 

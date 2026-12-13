@@ -13,7 +13,7 @@ const scryptAsync = promisify(crypto.scrypt);
 import axios from 'axios';
 import express from 'express';
 import compression from 'compression';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import pLimit from 'p-limit';
 import sharp from 'sharp';
 import multer from 'multer';
@@ -50,13 +50,155 @@ import {
 
 dotenv.config();
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname  = path.dirname(__filename);
+
+export function parseConfigJsonText(rawText: string): Record<string, unknown> {
+  // Strip JSONC comments (// ... and /* ... */) and trailing commas outside string literals
+  let out = '';
+  let inString = false;
+  let escapeNext = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < rawText.length; i++) {
+    const ch = rawText[i];
+    const next = rawText[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') {
+        inLineComment = false;
+        out += ch;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (inString) {
+      out += ch;
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\') {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  // Remove trailing commas outside strings before } or ]
+  let normalized = '';
+  inString = false;
+  escapeNext = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (inString) {
+      normalized += ch;
+      if (escapeNext) escapeNext = false;
+      else if (ch === '\\') escapeNext = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      normalized += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === '}' || out[j] === ']') {
+        continue;
+      }
+    }
+    normalized += ch;
+  }
+
+  const parsed = JSON.parse(normalized);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return {};
+}
+
+const loadedFileConfig: Record<string, unknown> = (() => {
+  const candidates = [
+    path.resolve(process.cwd(), 'config.json'),
+    path.resolve(__dirname, '..', 'config.json'),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        return parseConfigJsonText(fs.readFileSync(cfgPath, 'utf8'));
+      }
+    } catch (err) {
+      console.warn(`[Config] Failed to parse ${cfgPath}, falling back to built-in defaults:`, (err as Error)?.message || err);
+    }
+  }
+  return {};
+})();
+
+export function getRuntimeConfig(key: string): string | undefined {
+  const envVal = process.env[key];
+  if (envVal !== undefined && String(envVal).trim() !== '') {
+    return String(envVal).trim();
+  }
+  const cfgVal = loadedFileConfig[key];
+  if (cfgVal !== undefined && cfgVal !== null && String(cfgVal).trim() !== '') {
+    return String(cfgVal).trim();
+  }
+  return undefined;
+}
+
+export function getRuntimeConfigBool(key: string, defaultValue = false): boolean {
+  const raw = getRuntimeConfig(key);
+  if (raw === undefined) return defaultValue;
+  const normalized = raw.toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  return defaultValue;
+}
+
+export function getRuntimeConfigNumber(key: string, defaultValue: number): number {
+  const raw = getRuntimeConfig(key);
+  if (raw === undefined) return defaultValue;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : defaultValue;
+}
+
 // Reuse TCP/TLS connections for upstream provider calls (Google Drive / OneDrive / CDNs)
 axios.defaults.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname  = path.dirname(__filename);
-const PORT       = process.env.PORT || 3000;
+const PORT       = getRuntimeConfig('PORT') || 3000;
 
 const SALT_ROUNDS = 10;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -90,31 +232,31 @@ const MEDIA_SIGNING_SECRET = (() => {
   }
   return crypto.randomBytes(32).toString('hex');
 })();
-const JOB_MAX_ATTEMPTS = Number(process.env.JOB_MAX_ATTEMPTS || 3);
+const JOB_MAX_ATTEMPTS = Math.max(1, getRuntimeConfigNumber('JOB_MAX_ATTEMPTS', 3));
 const JOB_LEASE_MS = 10 * 60 * 1000;
 
 const API_ID = Number(process.env.TELEGRAM_API_ID);
 const API_HASH = process.env.TELEGRAM_API_HASH;
 
 // ─── Thumbnail, Dedicated Temp Dir & Resource Protection Configuration ───────
-const THUMB_DIR = process.env.THUMB_DIR || path.join(os.tmpdir(), 'cloudyte-thumbs');
-const TEMP_DIR  = process.env.TEMP_DIR || path.join(os.tmpdir(), 'cloudyte-temp');
-const TEMP_DROP_DIR = process.env.TEMP_DROP_DIR || path.join(TEMP_DIR, 'temp-drop-area');
+const THUMB_DIR = getRuntimeConfig('THUMB_DIR') || path.join(os.tmpdir(), 'cloudyte-thumbs');
+const TEMP_DIR  = getRuntimeConfig('TEMP_DIR') || path.join(os.tmpdir(), 'cloudyte-temp');
+const TEMP_DROP_DIR = getRuntimeConfig('TEMP_DROP_DIR') || path.join(TEMP_DIR, 'temp-drop-area');
 for (const dir of [THUMB_DIR, TEMP_DIR, TEMP_DROP_DIR]) {
   if (!fs.existsSync(dir)) {
     try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
   }
 }
 
-const SHUTDOWN_TIMEOUT_MS = Number(process.env.SHUTDOWN_TIMEOUT_MS || 15_000);
-const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS || 3_000);
-const PROVIDER_API_TIMEOUT_MS = Number(process.env.PROVIDER_API_TIMEOUT_MS || 30_000);
-const DOWNLOAD_IDLE_TIMEOUT_MS = Number(process.env.DOWNLOAD_IDLE_TIMEOUT_MS || 60_000);
-const MAX_CONCURRENT_UPLOADS_PER_USER = Number(process.env.MAX_CONCURRENT_UPLOADS_PER_USER || 5);
-const MAX_GLOBAL_CONCURRENT_UPLOADS = Number(process.env.MAX_GLOBAL_CONCURRENT_UPLOADS || 25);
-const MAX_DAILY_UPLOAD_BYTES_PER_USER = Number(process.env.MAX_DAILY_UPLOAD_BYTES_PER_USER || 20 * 1024 * 1024 * 1024);
-const MAX_CONCURRENT_DOWNLOADS_PER_USER = Number(process.env.MAX_CONCURRENT_DOWNLOADS_PER_USER || 10);
-const MAX_JOB_QUEUE_DEPTH = Number(process.env.MAX_JOB_QUEUE_DEPTH || 500);
+const SHUTDOWN_TIMEOUT_MS = getRuntimeConfigNumber('SHUTDOWN_TIMEOUT_MS', 15_000);
+const SLOW_REQUEST_MS = getRuntimeConfigNumber('SLOW_REQUEST_MS', 3_000);
+const PROVIDER_API_TIMEOUT_MS = getRuntimeConfigNumber('PROVIDER_API_TIMEOUT_MS', 30_000);
+const DOWNLOAD_IDLE_TIMEOUT_MS = getRuntimeConfigNumber('DOWNLOAD_IDLE_TIMEOUT_MS', 60_000);
+const MAX_CONCURRENT_UPLOADS_PER_USER = getRuntimeConfigNumber('MAX_CONCURRENT_UPLOADS_PER_USER', 5);
+const MAX_GLOBAL_CONCURRENT_UPLOADS = getRuntimeConfigNumber('MAX_GLOBAL_CONCURRENT_UPLOADS', 25);
+const MAX_DAILY_UPLOAD_BYTES_PER_USER = getRuntimeConfigNumber('MAX_DAILY_UPLOAD_BYTES_PER_USER', 20 * 1024 * 1024 * 1024);
+const MAX_CONCURRENT_DOWNLOADS_PER_USER = getRuntimeConfigNumber('MAX_CONCURRENT_DOWNLOADS_PER_USER', 10);
+const MAX_JOB_QUEUE_DEPTH = getRuntimeConfigNumber('MAX_JOB_QUEUE_DEPTH', 500);
 const WORKER_ID = `worker_${process.pid}_${ crypto.randomBytes(4).toString('hex') }`;
 
 const thumbLimit = pLimit(10);
@@ -122,7 +264,7 @@ const inFlightThumbs = new Map<string, Promise<string | null>>();
 const inFlightCacheLoads = new Map<string, Promise<any>>();
 const providerLimits = new Map<string, ReturnType<typeof pLimit>>();
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
-const MIN_TEMP_FREE_BYTES = Number(process.env.MIN_TEMP_FREE_BYTES || 5 * 1024 * 1024 * 1024);
+const MIN_TEMP_FREE_BYTES = getRuntimeConfigNumber('MIN_TEMP_FREE_BYTES', 5 * 1024 * 1024 * 1024);
 
 // Active resource concurrency tracking
 const activeUploadsByUser = new Map<string, number>();
@@ -546,12 +688,12 @@ const upload = multer({
 
 // ─── MongoDB (with auto-reconnect, pool & socket timeouts, and per-query maxTimeMS) ───
 const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017';
-const MONGODB_QUERY_TIMEOUT_MS = Math.max(1000, Number(process.env.MONGODB_QUERY_TIMEOUT_MS || 15_000));
+const MONGODB_QUERY_TIMEOUT_MS = Math.max(1000, getRuntimeConfigNumber('MONGODB_QUERY_TIMEOUT_MS', 15_000));
 const client   = new MongoClient(mongoUri, {
   serverSelectionTimeoutMS: 5000,
   connectTimeoutMS: 5000,
-  socketTimeoutMS: Number(process.env.MONGODB_SOCKET_TIMEOUT_MS || 45_000),
-  maxPoolSize: Number(process.env.MONGODB_MAX_POOL_SIZE || 20),
+  socketTimeoutMS: getRuntimeConfigNumber('MONGODB_SOCKET_TIMEOUT_MS', 45_000),
+  maxPoolSize: getRuntimeConfigNumber('MONGODB_MAX_POOL_SIZE', 20),
   minPoolSize: 1,
   retryWrites: true,
   retryReads: true,
@@ -783,7 +925,7 @@ export async function runEncryptionMigration(database: any) {
 }
 
 async function runIndexDiagnostics(database: any) {
-  if (process.env.MONGODB_INDEX_DIAGNOSTICS !== 'true') return;
+  if (!getRuntimeConfigBool('MONGODB_INDEX_DIAGNOSTICS', false)) return;
   const checks = [
     { collection: 'tg_files', filter: { accountId: new ObjectId('000000000000000000000000'), folder: '' }, sort: { date: -1, _id: -1 } },
     { collection: 'tg_files', filter: { accountId: new ObjectId('000000000000000000000000'), folder: '', name: /example/i }, sort: { name: 1 } },
@@ -925,9 +1067,9 @@ type LoginAttemptState = {
   lastFailedAt: number;
   lockedUntil: number | null;
 };
-const LOGIN_MAX_ATTEMPTS = Math.max(3, Number(process.env.LOGIN_MAX_ATTEMPTS || 8));
-const LOGIN_LOCKOUT_MS = Math.max(60_000, Number(process.env.LOGIN_LOCKOUT_MS || 15 * 60 * 1000));
-const LOGIN_WINDOW_MS = Math.max(60_000, Number(process.env.LOGIN_WINDOW_MS || 15 * 60 * 1000));
+const LOGIN_MAX_ATTEMPTS = Math.max(3, getRuntimeConfigNumber('LOGIN_MAX_ATTEMPTS', 8));
+const LOGIN_LOCKOUT_MS = Math.max(60_000, getRuntimeConfigNumber('LOGIN_LOCKOUT_MS', 15 * 60 * 1000));
+const LOGIN_WINDOW_MS = Math.max(60_000, getRuntimeConfigNumber('LOGIN_WINDOW_MS', 15 * 60 * 1000));
 const loginAttemptsByKey = new Map<string, LoginAttemptState>();
 
 export function resetLoginAttemptsForTest() {
@@ -1044,14 +1186,14 @@ function isLoopbackHostname(rawHost: string): boolean {
 
 function getConfiguredAllowedHosts(): Set<string> {
   const allowed = new Set<string>();
-  const rawHosts = String(process.env.ALLOWED_HOSTS || '').trim();
+  const rawHosts = String(getRuntimeConfig('ALLOWED_HOSTS') || '').trim();
   if (rawHosts) {
     for (const part of rawHosts.split(',')) {
       const h = part.trim().toLowerCase();
       if (h) allowed.add(h);
     }
   }
-  const rawOrigins = String(process.env.ALLOWED_ORIGINS || '').trim();
+  const rawOrigins = String(getRuntimeConfig('ALLOWED_ORIGINS') || '').trim();
   if (rawOrigins) {
     for (const part of rawOrigins.split(',')) {
       const o = part.trim();
@@ -1362,7 +1504,7 @@ export function originGuardMiddleware(req: any, res: any, next: any) {
     ? req.headers['sec-fetch-site'].trim().toLowerCase()
     : '';
   const hasCustomHeader = Boolean(String(req.headers?.['x-requested-with'] || '').trim());
-  const allowedEnv = (process.env.ALLOWED_ORIGINS || '').trim();
+  const allowedEnv = (getRuntimeConfig('ALLOWED_ORIGINS') || '').trim();
   const rawCookieHeader = typeof req.headers?.cookie === 'string' ? req.headers.cookie : '';
   const hasSessionCookie = Boolean(parseSessionCookie(req));
   const hasTempDropCookie = /(?:^|;\s*)cloudyte_td_(?:own|pin)_[A-Za-z0-9_-]+=/.test(rawCookieHeader);

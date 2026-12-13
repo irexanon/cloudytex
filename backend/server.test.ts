@@ -29,6 +29,7 @@ const {
   TEMP_DIR,
 } = await import('./server.ts');
 const { clearTgChannelAccessCache, withTgPoolClient, getTgBotPoolStatus } = await import('./provider.ts');
+const { getRuntimeConfig, getRuntimeConfigBool, getRuntimeConfigNumber, parseConfigJsonText } = await import('./core.ts');
 
 // ─── In-memory MongoDB Mock for Integration Tests ───────────────────────────
 function matchesQuery(doc: any, query: any): boolean {
@@ -4415,6 +4416,39 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
       assert.equal((await fetch(`${baseUrl}/api/accounts/${String(tgAccount1Id)}/encryption/key-backup`, { headers: manageHeaders })).status, 403);
     } finally {
       setTestDependencies({ bot: null });
+    }
+  });
+
+  await t.test('75. config.json is valid JSON with comments, provides runtime defaults, supports JSONC comments, and process.env overrides cleanly', async () => {
+    const rawConfig = fs.readFileSync(path.resolve(process.cwd(), 'config.json'), 'utf8');
+    const strictParsed = JSON.parse(rawConfig);
+    assert.equal(strictParsed.MAX_CONCURRENT_JOBS, 3);
+    assert.equal(typeof strictParsed['// TRUST_PROXY'], 'string');
+
+    const jsoncParsed = parseConfigJsonText(`{
+      // user line comment
+      "ALLOWED_ORIGINS": "https://cloud.example.com", /* block comment */
+      "MAX_CONCURRENT_JOBS": 5,
+    }`);
+    assert.equal(jsoncParsed.ALLOWED_ORIGINS, 'https://cloud.example.com');
+    assert.equal(jsoncParsed.MAX_CONCURRENT_JOBS, 5);
+
+    assert.equal(getRuntimeConfigNumber('MAX_CONCURRENT_JOBS', 99), 3);
+    assert.equal(getRuntimeConfigBool('TRUST_PROXY', true), false);
+    assert.equal(getRuntimeConfig('JSON_BODY_LIMIT'), '1mb');
+
+    const prevJobs = process.env.MAX_CONCURRENT_JOBS;
+    const prevTrust = process.env.TRUST_PROXY;
+    try {
+      process.env.MAX_CONCURRENT_JOBS = '7';
+      process.env.TRUST_PROXY = 'true';
+      assert.equal(getRuntimeConfigNumber('MAX_CONCURRENT_JOBS', 3), 7);
+      assert.equal(getRuntimeConfigBool('TRUST_PROXY', false), true);
+    } finally {
+      if (prevJobs === undefined) delete process.env.MAX_CONCURRENT_JOBS;
+      else process.env.MAX_CONCURRENT_JOBS = prevJobs;
+      if (prevTrust === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrust;
     }
   });
 });

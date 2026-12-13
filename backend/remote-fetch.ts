@@ -12,6 +12,7 @@ import {
   MAX_UPLOAD_BYTES,
   hasTempDiskHeadroom,
   nanoid,
+  getRuntimeConfigNumber,
 } from './core.ts';
 
 import {
@@ -21,7 +22,7 @@ import {
 
 export const DEFAULT_MAX_URL_UPLOAD_BYTES = Math.min(
   MAX_UPLOAD_BYTES,
-  Math.max(10 * 1024 * 1024, Number(process.env.MAX_URL_UPLOAD_BYTES || 500 * 1024 * 1024))
+  Math.max(10 * 1024 * 1024, getRuntimeConfigNumber('MAX_URL_UPLOAD_BYTES', 500 * 1024 * 1024))
 );
 const MAX_URL_REDIRECTS = 3;
 const URL_FETCH_TIMEOUT_MS = 60_000;

@@ -6,7 +6,7 @@ import stream from 'stream';
 import axios from 'axios';
 import express from 'express';
 import compression from 'compression';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
 import bcrypt from 'bcrypt';
 import { ObjectId } from 'mongodb';
@@ -145,6 +145,9 @@ import {
   verifyAndClearOAuthBrowserNonce,
   createOAuthState,
   consumeOAuthState,
+  getRuntimeConfig,
+  getRuntimeConfigBool,
+  getRuntimeConfigNumber,
 } from './core.ts';
 
 import {
@@ -217,13 +220,13 @@ import {
 // ─── Express app setup ────────────────────────────────────────────────────────
 export const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
+app.set('trust proxy', getRuntimeConfigBool('TRUST_PROXY', false) ? 1 : false);
 const DUMMY_LOGIN_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8d2G6u3mP6tN8xH8gH3L5vC6pQ7n2a';
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  const strictFraming = process.env.NODE_ENV === 'production' && process.env.ALLOW_IFRAME_EMBED !== 'true';
+  const strictFraming = process.env.NODE_ENV === 'production' && !getRuntimeConfigBool('ALLOW_IFRAME_EMBED', false);
   if (strictFraming) {
     res.setHeader('X-Frame-Options', 'DENY');
   }
@@ -241,7 +244,7 @@ app.use((req, res, next) => {
   ].join('; ');
   res.setHeader('Content-Security-Policy', baseCsp);
   if (process.env.NODE_ENV === 'production') res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean);
+  const allowedOrigins = (getRuntimeConfig('ALLOWED_ORIGINS') || '').split(',').map(value => value.trim()).filter(Boolean);
   const origin = req.headers.origin;
   if (origin && allowedOrigins.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -271,7 +274,7 @@ app.use('/api/tgdrive/:accountId/import', express.json({ limit: '15mb' }));
 app.use('/api/ai/upload-text', express.json({ limit: '12mb' }));
 app.use('/mcp', express.json({ limit: '12mb' }));
 app.use('/api/mcp', express.json({ limit: '12mb' }));
-app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '1mb' }));
+app.use(express.json({ limit: getRuntimeConfig('JSON_BODY_LIMIT') || '1mb' }));
 app.use(originGuardMiddleware);
 // Correlate client-visible failures with server logs without logging credentials.
 app.use((req: any, res, next) => {
@@ -368,7 +371,7 @@ const authLimiter = rateLimit({
 
 const uploadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: Number(process.env.UPLOAD_REQUESTS_PER_WINDOW || 300),
+  max: getRuntimeConfigNumber('UPLOAD_REQUESTS_PER_WINDOW', 300),
   standardHeaders: true,
   legacyHeaders: false,
   skip: () => process.env.CLOUDYTE_TEST_MODE === '1',
@@ -386,7 +389,7 @@ const downloadLimiter = rateLimit({
 
 const heavyApiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: Number(process.env.HEAVY_API_REQUESTS_PER_MIN || 60),
+  max: getRuntimeConfigNumber('HEAVY_API_REQUESTS_PER_MIN', 60),
   standardHeaders: true,
   legacyHeaders: false,
   skip: () => process.env.CLOUDYTE_TEST_MODE === '1',
