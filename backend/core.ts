@@ -275,6 +275,7 @@ let isShuttingDown = false;
 
 export const STANDARD_ERROR_CODES = {
   BAD_REQUEST: 'BAD_REQUEST',
+  PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
   UNAUTHORIZED: 'UNAUTHORIZED',
   FORBIDDEN: 'FORBIDDEN',
   NOT_FOUND: 'NOT_FOUND',
@@ -489,6 +490,7 @@ function errorCode(status: number) {
   if (status === 403) return STANDARD_ERROR_CODES.FORBIDDEN;
   if (status === 404) return STANDARD_ERROR_CODES.NOT_FOUND;
   if (status === 409) return STANDARD_ERROR_CODES.CONFLICT;
+  if (status === 413) return STANDARD_ERROR_CODES.PAYLOAD_TOO_LARGE;
   if (status === 429) return STANDARD_ERROR_CODES.RATE_LIMITED;
   if (status === 502 || status === 503 || status === 504) return STANDARD_ERROR_CODES.PROVIDER_ERROR;
   if (status === 507) return STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE;
@@ -1081,50 +1083,128 @@ export function getClientIp(req: any): string {
   return String(req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
 }
 
-export function checkLoginAllowed(username: string, ip: string): { allowed: boolean; retryAfterSec: number; failures: number } {
+export async function checkLoginAllowed(
+  username: string,
+  ip: string,
+  database?: any
+): Promise<{ allowed: boolean; retryAfterSec: number; failures: number }> {
   const now = Date.now();
   // Scope username lockout to (username, ip) + per-IP bucket so a remote attacker cannot DoS-lock another user's account
   const cleanUser = String(username || '').trim().toLowerCase();
   const cleanIp = String(ip || 'unknown').trim();
-  const keys = [`userip:${cleanUser}:${cleanIp}`, `ip:${cleanIp}`];
+  const keys = [`login:userip:${cleanUser}:${cleanIp}`, `login:ip:${cleanIp}`];
+  const activeDb = database || db;
   let maxFailures = 0;
+
   for (const key of keys) {
-    const entry = loginAttemptsByKey.get(key);
-    if (!entry) continue;
-    if (entry.lockedUntil && entry.lockedUntil > now) {
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)),
-        failures: entry.count,
-      };
+    let entry = loginAttemptsByKey.get(key);
+    if (entry) {
+      if (entry.lockedUntil && entry.lockedUntil > now) {
+        return {
+          allowed: false,
+          retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)),
+          failures: entry.count,
+        };
+      }
+      if (now - entry.lastFailedAt > LOGIN_WINDOW_MS) {
+        loginAttemptsByKey.delete(key);
+        entry = undefined;
+      }
     }
-    if (now - entry.lastFailedAt > LOGIN_WINDOW_MS) {
-      loginAttemptsByKey.delete(key);
-      continue;
+
+    if (!entry && activeDb && typeof activeDb.collection === 'function') {
+      try {
+        const doc = await activeDb.collection('rate_limits').findOne({ _id: key });
+        if (doc) {
+          const lockedUntilMs = doc.lockedUntil ? new Date(doc.lockedUntil).getTime() : null;
+          const lastAtMs = doc.lastFailedAt
+            ? new Date(doc.lastFailedAt).getTime()
+            : (doc.lastAt ? new Date(doc.lastAt).getTime() : 0);
+          const firstAtMs = doc.firstFailedAt ? new Date(doc.firstFailedAt).getTime() : lastAtMs;
+          const count = Number(doc.count || 0);
+          if (lockedUntilMs && lockedUntilMs > now) {
+            entry = { count, firstFailedAt: firstAtMs || now, lastFailedAt: lastAtMs || now, lockedUntil: lockedUntilMs };
+            loginAttemptsByKey.set(key, entry);
+            return {
+              allowed: false,
+              retryAfterSec: Math.max(1, Math.ceil((lockedUntilMs - now) / 1000)),
+              failures: count,
+            };
+          }
+          if (lastAtMs && now - lastAtMs <= LOGIN_WINDOW_MS) {
+            entry = { count, firstFailedAt: firstAtMs || now, lastFailedAt: lastAtMs, lockedUntil: null };
+            loginAttemptsByKey.set(key, entry);
+          }
+        }
+      } catch { /* fall back to in-memory cache */ }
     }
-    if (entry.count > maxFailures) maxFailures = entry.count;
+
+    if (entry && entry.count > maxFailures) maxFailures = entry.count;
   }
   return { allowed: true, retryAfterSec: 0, failures: maxFailures };
 }
 
-export async function recordLoginFailure(username: string, ip: string): Promise<{ locked: boolean; retryAfterSec: number; failures: number }> {
+export async function recordLoginFailure(
+  username: string,
+  ip: string,
+  database?: any
+): Promise<{ locked: boolean; retryAfterSec: number; failures: number }> {
   const now = Date.now();
   const cleanUser = String(username || '').trim().toLowerCase();
   const cleanIp = String(ip || 'unknown').trim();
-  const keys = [`userip:${cleanUser}:${cleanIp}`, `ip:${cleanIp}`];
+  const keys = [`login:userip:${cleanUser}:${cleanIp}`, `login:ip:${cleanIp}`];
+  const activeDb = database || db;
   let maxCount = 0;
   let lockedUntil: number | null = null;
+
   for (const key of keys) {
-    const prev = loginAttemptsByKey.get(key);
+    let prev = loginAttemptsByKey.get(key);
+    if (!prev && activeDb && typeof activeDb.collection === 'function') {
+      try {
+        const doc = await activeDb.collection('rate_limits').findOne({ _id: key });
+        if (doc) {
+          const lastAtMs = doc.lastFailedAt
+            ? new Date(doc.lastFailedAt).getTime()
+            : (doc.lastAt ? new Date(doc.lastAt).getTime() : 0);
+          const firstAtMs = doc.firstFailedAt ? new Date(doc.firstFailedAt).getTime() : lastAtMs;
+          prev = {
+            count: Number(doc.count || 0),
+            firstFailedAt: firstAtMs || now,
+            lastFailedAt: lastAtMs || 0,
+            lockedUntil: doc.lockedUntil ? new Date(doc.lockedUntil).getTime() : null,
+          };
+        }
+      } catch { /* ignore */ }
+    }
+
     const expired = !prev || (now - prev.lastFailedAt > LOGIN_WINDOW_MS);
     const count = expired ? 1 : prev.count + 1;
+    const firstFailedAt = expired ? now : prev.firstFailedAt;
     const nextLockedUntil = count >= LOGIN_MAX_ATTEMPTS ? now + LOGIN_LOCKOUT_MS : null;
     loginAttemptsByKey.set(key, {
       count,
-      firstFailedAt: expired ? now : prev.firstFailedAt,
+      firstFailedAt,
       lastFailedAt: now,
       lockedUntil: nextLockedUntil,
     });
+    if (activeDb && typeof activeDb.collection === 'function') {
+      try {
+        await activeDb.collection('rate_limits').updateOne(
+          { _id: key },
+          {
+            $set: {
+              count,
+              firstFailedAt: new Date(firstFailedAt),
+              lastFailedAt: new Date(now),
+              lastAt: new Date(now),
+              lockedUntil: nextLockedUntil ? new Date(nextLockedUntil) : null,
+              expiresAt: new Date((nextLockedUntil || now) + Math.max(LOGIN_WINDOW_MS, LOGIN_LOCKOUT_MS)),
+            },
+          },
+          { upsert: true }
+        );
+      } catch { /* ignore persistence failure */ }
+    }
     if (count > maxCount) maxCount = count;
     if (nextLockedUntil && (!lockedUntil || nextLockedUntil > lockedUntil)) {
       lockedUntil = nextLockedUntil;
@@ -1142,11 +1222,17 @@ export async function recordLoginFailure(username: string, ip: string): Promise<
   };
 }
 
-export function recordLoginSuccess(username: string, ip: string) {
+export async function recordLoginSuccess(username: string, ip: string, database?: any): Promise<void> {
   const cleanUser = String(username || '').trim().toLowerCase();
   const cleanIp = String(ip || 'unknown').trim();
-  loginAttemptsByKey.delete(`userip:${cleanUser}:${cleanIp}`);
-  loginAttemptsByKey.delete(`ip:${cleanIp}`);
+  const keys = [`login:userip:${cleanUser}:${cleanIp}`, `login:ip:${cleanIp}`];
+  const activeDb = database || db;
+  for (const key of keys) {
+    loginAttemptsByKey.delete(key);
+    if (activeDb && typeof activeDb.collection === 'function') {
+      try { await activeDb.collection('rate_limits').deleteOne({ _id: key }); } catch { /* ignore */ }
+    }
+  }
 }
 
 export const SESSION_COOKIE_NAME = 'cloudyte_session';
@@ -1270,7 +1356,9 @@ export function setHttpOnlyCookie(
     xfProto === 'https' ||
     String(process.env.APP_URL || '').startsWith('https://')
   );
-  const isSecure = isHttps || (isProduction && !isLoopbackHostname(rawHost));
+  const isProdRuntime = process.env.NODE_ENV === 'production';
+  const isSecure = isHttps || (isProdRuntime && !isLoopbackHostname(rawHost));
+  const allowCrossSiteCookie = !isProdRuntime || getRuntimeConfigBool('ALLOW_IFRAME_EMBED', false);
   const attrs = [
     `${name}=${encodeURIComponent(value)}`,
     `Path=${pathAttr}`,
@@ -1278,7 +1366,11 @@ export function setHttpOnlyCookie(
     `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
   ];
   if (isSecure) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    if (allowCrossSiteCookie) {
+      attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('Secure', 'SameSite=Lax');
+    }
   } else {
     attrs.push('SameSite=Lax');
   }

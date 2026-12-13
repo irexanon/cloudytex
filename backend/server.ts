@@ -492,8 +492,9 @@ app.post('/api/login', async (req: any, res: any) => {
     return res.status(401).json({ error: 'Invalid credentials' });
   }
 
+  const database = req.db || db || await connectToMongo();
   const clientIp = getClientIp(req);
-  const loginCheck = checkLoginAllowed(cleanUsername, clientIp);
+  const loginCheck = await checkLoginAllowed(cleanUsername, clientIp, database);
   if (!loginCheck.allowed) {
     res.setHeader('Retry-After', String(loginCheck.retryAfterSec));
     recordAuditEvent('login_locked', { username: cleanUsername, ip: clientIp, retryAfterSec: loginCheck.retryAfterSec });
@@ -507,8 +508,6 @@ app.post('/api/login', async (req: any, res: any) => {
     );
   }
 
-  const database = db || await connectToMongo();
-
   const user = await database.collection('users').findOne({ username: cleanUsername });
   // Always run bcrypt.compare (against dummy hash if missing/disabled) and return identical error to prevent user enumeration
   const hashToCompare = user && user.isActive && typeof user.password === 'string'
@@ -516,7 +515,7 @@ app.post('/api/login', async (req: any, res: any) => {
     : DUMMY_LOGIN_BCRYPT_HASH;
   const match = await bcrypt.compare(password, hashToCompare);
   if (!user || !user.isActive || !match) {
-    const fail = await recordLoginFailure(cleanUsername, clientIp);
+    const fail = await recordLoginFailure(cleanUsername, clientIp, database);
     recordAuditEvent('login_failed', {
       username: cleanUsername,
       userId: user ? String(user._id) : undefined,
@@ -528,7 +527,7 @@ app.post('/api/login', async (req: any, res: any) => {
     return res.status(401).json({ error: 'Invalid credentials' });
   }
 
-  recordLoginSuccess(cleanUsername, clientIp);
+  await recordLoginSuccess(cleanUsername, clientIp, database);
 
   const sessionToken = nanoid(32);
   const sessionId = nanoid(12);
@@ -6196,9 +6195,47 @@ app.get(['/api/cli/download', '/cli/cloudyte.mjs'], (req: any, res: any) => {
   res.sendFile(cliPath);
 });
 
+export function isBlockedDevStaticPath(rawPath: string): boolean {
+  let normalized = String(rawPath || '').split('?')[0];
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch { /* keep raw */ }
+  const lower = normalized.replace(/\\/g, '/').toLowerCase();
+  if (lower.startsWith('/@fs/') || lower === '/@fs') return true;
+  if (lower === '/backend' || lower.startsWith('/backend/')) return true;
+  if (lower.startsWith('/.env') || lower.includes('/.env')) return true;
+  if (lower.startsWith('/.git') || lower.includes('/.git/')) return true;
+  const exactBlocked = new Set([
+    '/server.ts',
+    '/config.json',
+    '/package.json',
+    '/package-lock.json',
+    '/tsconfig.json',
+    '/vite.config.ts',
+    '/dockerfile',
+    '/.dockerignore',
+    '/.gitignore',
+    '/api_documentation.md',
+    '/readme.md',
+    '/metadata.json',
+  ]);
+  return exactBlocked.has(lower);
+}
+
+// Always return structured JSON 404 for unmatched /api/* routes (both dev and production)
+app.use('/api', (req: any, res: any) => {
+  return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'API endpoint not found', req.requestId, false);
+});
+
 // ─── Vite / Static Middleware ────────────────────────────────────────────────
 if (process.env.CLOUDYTE_TEST_MODE !== '1') {
   if (process.env.NODE_ENV !== 'production') {
+    app.use((req: any, res: any, next: any) => {
+      if (isBlockedDevStaticPath(req.path || req.url || '')) {
+        return res.status(404).type('text/plain').send('Not Found');
+      }
+      return next();
+    });
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
     app.use(vite.middlewares);
   } else {
@@ -6216,8 +6253,11 @@ if (process.env.CLOUDYTE_TEST_MODE !== '1') {
 // ─── 7. ROBUSTNESS: Final Express Error Handler ───────────────────────────────
 app.use((err: any, req: any, res: any, next: any) => {
   const isMulterLimit = err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE';
-  const status = isMulterLimit ? 413 : (Number(err?.status || err?.statusCode) || 500);
-  const code = isMulterLimit ? STANDARD_ERROR_CODES.BAD_REQUEST : (err?.code && typeof err.code === 'string' && status < 500 ? err.code : errorCode(status));
+  const isBodyLimit = err?.type === 'entity.too.large' || Number(err?.status || err?.statusCode) === 413;
+  const status = (isMulterLimit || isBodyLimit) ? 413 : (Number(err?.status || err?.statusCode) || 500);
+  const code = (isMulterLimit || isBodyLimit)
+    ? STANDARD_ERROR_CODES.PAYLOAD_TOO_LARGE
+    : (err?.code && typeof err.code === 'string' && status < 500 ? err.code : errorCode(status));
   console.error(JSON.stringify({
     event: 'unhandled_express_error',
     requestId: req?.requestId || 'unknown',
@@ -6234,7 +6274,7 @@ app.use((err: any, req: any, res: any, next: any) => {
   }
   const clientMessage = status >= 500
     ? 'Internal Server Error'
-    : (isMulterLimit ? 'Uploaded file exceeds maximum allowed size' : (err?.message || 'Bad Request'));
+    : (isMulterLimit ? 'Uploaded file exceeds maximum allowed size' : (isBodyLimit ? 'Request payload exceeds maximum allowed size' : (err?.message || 'Bad Request')));
   apiError(res, status, code, clientMessage, req?.requestId, status >= 500 || status === 429);
 });
 

@@ -485,7 +485,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
     const username = parts[1].trim();
     const password = parts[2];
     const tgThrottleKey = `tg:${ctx.from.id}`;
-    const loginAllowed = checkLoginAllowed(username, tgThrottleKey);
+    const loginAllowed = await checkLoginAllowed(username, tgThrottleKey, database);
     if (!loginAllowed.allowed) {
       recordAuditEvent('tg_login_locked', { username, tgId: String(ctx.from.id), retryAfterSec: loginAllowed.retryAfterSec });
       return ctx.reply(`⏳ Too many failed login attempts. Try again in ${loginAllowed.retryAfterSec} seconds.`);
@@ -497,12 +497,12 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
       : DUMMY_BCRYPT_HASH;
     const match = await bcrypt.compare(password, hashToCompare);
     if (!user || user.isActive === false || !match) {
-      await recordLoginFailure(username, tgThrottleKey);
+      await recordLoginFailure(username, tgThrottleKey, database);
       recordAuditEvent('tg_login_failed', { username, tgId: String(ctx.from.id) });
       return ctx.reply('❌ Invalid credentials');
     }
 
-    recordLoginSuccess(username, tgThrottleKey);
+    await recordLoginSuccess(username, tgThrottleKey, database);
     await database.collection('users').updateOne(
       { _id: user._id },
       { $addToSet: { tgIds: String(ctx.from.id) } }

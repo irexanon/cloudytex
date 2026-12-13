@@ -27,9 +27,11 @@ const {
   runJobWorker,
   runEncryptionMigration,
   TEMP_DIR,
+  isBlockedDevStaticPath,
+  resetLoginAttemptsForTest,
 } = await import('./server.ts');
 const { clearTgChannelAccessCache, withTgPoolClient, getTgBotPoolStatus } = await import('./provider.ts');
-const { getRuntimeConfig, getRuntimeConfigBool, getRuntimeConfigNumber, parseConfigJsonText } = await import('./core.ts');
+const { getRuntimeConfig, getRuntimeConfigBool, getRuntimeConfigNumber, parseConfigJsonText, setHttpOnlyCookie } = await import('./core.ts');
 
 // ─── In-memory MongoDB Mock for Integration Tests ───────────────────────────
 function matchesQuery(doc: any, query: any): boolean {
@@ -4450,6 +4452,96 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
       if (prevTrust === undefined) delete process.env.TRUST_PROXY;
       else process.env.TRUST_PROXY = prevTrust;
     }
+  });
+
+  await t.test('76. Hardening fixes: MongoDB-persisted login lockouts survive cache reset, strict prod SameSite=Lax cookie, dev source guard, JSON /api 404, and 413 PAYLOAD_TOO_LARGE', async () => {
+    // 1. Login lockout persists in MongoDB rate_limits even after clearing in-memory cache
+    resetLoginAttemptsForTest();
+    await mockDb.collection('rate_limits').deleteMany({ _id: /^login:/ });
+    try {
+      for (let i = 0; i < 8; i++) {
+        const failRes = await fetch(`${baseUrl}/api/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'persist_lock_user', password: 'WrongPassword123!' }),
+        });
+        assert.equal(failRes.status, 401);
+      }
+      // Simulate server restart by wiping in-memory login cache only
+      resetLoginAttemptsForTest();
+      const lockedAfterRestart = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'persist_lock_user', password: 'WrongPassword123!' }),
+      });
+      assert.equal(lockedAfterRestart.status, 429);
+      assert.ok(Number(lockedAfterRestart.headers.get('retry-after')) > 0);
+    } finally {
+      resetLoginAttemptsForTest();
+      await mockDb.collection('rate_limits').deleteMany({ _id: /^login:/ });
+    }
+
+    // 2. Production Set-Cookie uses SameSite=Lax by default and SameSite=None; Partitioned only when ALLOW_IFRAME_EMBED=true
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevEmbed = process.env.ALLOW_IFRAME_EMBED;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.ALLOW_IFRAME_EMBED;
+      const headersDefault: string[] = [];
+      setHttpOnlyCookie(
+        { secure: true, headers: { host: 'drive.example.com' }, app: { get: () => false } },
+        { append: (_k: string, v: string) => headersDefault.push(v) },
+        'cloudyte_session',
+        'tok_prod_1',
+        3600
+      );
+      assert.equal(headersDefault.length, 1);
+      assert.match(headersDefault[0], /HttpOnly/);
+      assert.match(headersDefault[0], /Secure/);
+      assert.match(headersDefault[0], /SameSite=Lax/);
+      assert.ok(!headersDefault[0].includes('SameSite=None'));
+
+      process.env.ALLOW_IFRAME_EMBED = 'true';
+      const headersEmbed: string[] = [];
+      setHttpOnlyCookie(
+        { secure: true, headers: { host: 'drive.example.com' }, app: { get: () => false } },
+        { append: (_k: string, v: string) => headersEmbed.push(v) },
+        'cloudyte_session',
+        'tok_prod_2',
+        3600
+      );
+      assert.match(headersEmbed[0], /SameSite=None/);
+      assert.match(headersEmbed[0], /Partitioned/);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevEmbed === undefined) delete process.env.ALLOW_IFRAME_EMBED;
+      else process.env.ALLOW_IFRAME_EMBED = prevEmbed;
+    }
+
+    // 3. Dev static path guard blocks server/config/internal files while allowing frontend assets
+    for (const blocked of ['/backend/server.ts', '/config.json', '/package.json', '/@fs/app/config.json', '/.env', '/.git/config', '/server.ts']) {
+      assert.equal(isBlockedDevStaticPath(blocked), true, `Expected blocked dev path: ${blocked}`);
+    }
+    for (const allowed of ['/frontend/App.tsx', '/index.html', '/@vite/client', '/assets/index.js']) {
+      assert.equal(isBlockedDevStaticPath(allowed), false, `Expected allowed dev path: ${allowed}`);
+    }
+
+    // 4. Unknown /api/* returns JSON 404 NOT_FOUND
+    const unknownApiRes = await fetch(`${baseUrl}/api/does-not-exist-xyz`);
+    assert.equal(unknownApiRes.status, 404);
+    const unknownApiJson: any = await unknownApiRes.json();
+    assert.equal(unknownApiJson.code, 'NOT_FOUND');
+
+    // 5. Oversized JSON payload returns 413 with PAYLOAD_TOO_LARGE (not INTERNAL_ERROR)
+    const oversizedRes = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'x', password: 'y', pad: 'A'.repeat(1_200_000) }),
+    });
+    assert.equal(oversizedRes.status, 413);
+    const oversizedJson: any = await oversizedRes.json();
+    assert.equal(oversizedJson.code, 'PAYLOAD_TOO_LARGE');
   });
 });
 

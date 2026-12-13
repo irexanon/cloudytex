@@ -398,7 +398,9 @@ export default function App() {
   }, []);
 
   const getAuthHeaders = useCallback(() => {
-    const headers: any = {};
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'XMLHttpRequest',
+    };
     if (authToken) headers['Authorization'] = `${tokenType} ${authToken}`;
     return headers;
   }, [authToken, tokenType]);
