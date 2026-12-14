@@ -4,7 +4,8 @@ import {
   LogOut, Cloud, HardDrive, X, RefreshCw, Check, CheckCircle2, LayoutGrid, 
   List as ListIcon, Info, Moon, Sun, Eye, Settings, MoreVertical, MoreHorizontal, 
   Share2, Send, ArrowLeft, ArrowUp, ArrowDown, ExternalLink, Archive, FileArchive, Copy,
-  Upload, ArrowLeftRight, Shield, SlidersHorizontal, AlertTriangle, UploadCloud, FolderOpen, Pause, Play, ChevronUp, Inbox, Globe
+  Upload, ArrowLeftRight, Shield, SlidersHorizontal, AlertTriangle, UploadCloud, FolderOpen, Pause, Play, ChevronUp, Inbox, Globe,
+  PanelLeftClose, PanelLeftOpen, KeyRound, Link2, MonitorSmartphone, Sliders
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { saveAs } from 'file-saver';
@@ -18,6 +19,8 @@ import JobsDrawer from "./components/modals/JobsDrawer";
 import AdminObservabilityPanel from "./components/modals/AdminObservabilityPanel";
 import TempDropView from "./components/TempDropView";
 import PublicFolderShareView from "./components/PublicFolderShareView";
+import AuthView from "./components/AuthView";
+import RightUtilityPanel from "./components/RightUtilityPanel";
 import DetailRow from "./components/DetailRow";
 import FileIcon from "./components/FileIcon";
 import TelegramIcon from "./components/Icons/TelegramIcon";
@@ -102,6 +105,18 @@ export default function App() {
   const [debouncedSearch, setDebouncedSearch] = useState(initialRoute.search);
   const [viewMode, setViewMode]           = useState<'list' | 'grid'>('grid');
   const [isDrivesExpanded, setIsDrivesExpanded] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isTabletViewport, setIsTabletViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1280 : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 1279px)');
+    const syncViewport = () => setIsTabletViewport(mq.matches);
+    syncViewport();
+    mq.addEventListener('change', syncViewport);
+    return () => mq.removeEventListener('change', syncViewport);
+  }, []);
   const [sortBy, setSortBy]               = useState<'name' | 'modified' | 'size'>('name');
   const [sortOrder, setSortOrder]         = useState<'asc' | 'desc'>('asc');
   const [isSortMenuOpen, setIsSortMenuOpen] = useState(false);
@@ -2713,135 +2728,24 @@ export default function App() {
       );
     }
 
-    const isRegDisabled = regSettings?.registrationEnabled === false;
-    const isWebRegDisabled = regSettings?.webRegistrationEnabled === false;
-    const canRegisterOnWeb = regSettings && !isRegDisabled && !isWebRegDisabled;
-
     return (
-      <div className={`min-h-screen bg-[var(--bg)] text-[var(--tx)] flex flex-col items-center justify-center p-6 relative transition-colors duration-200 ${isDarkMode ? 'dark' : ''}`}>
-        {/* Theme toggle in corner */}
-        <button
-          type="button"
-          onClick={() => setIsDarkMode(!isDarkMode)}
-          className="fixed top-5 right-5 w-10 h-10 rounded-full bg-[var(--sf)] border border-[var(--bd)] text-[var(--sub)] hover:text-[var(--tx)] flex items-center justify-center transition-colors"
-          title={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-        >
-          {isDarkMode ? <Sun size={18} /> : <Moon size={18} />}
-        </button>
-
-        <div className="w-full max-w-[400px] bg-[var(--sf)] border border-[var(--bd)] rounded-[28px] p-8 shadow-sm">
-          <div className="flex flex-col items-center text-center mb-7">
-            <div className="w-12 h-12 rounded-2xl bg-[var(--primary)] text-[var(--on-primary)] flex items-center justify-center shadow-md shadow-black/20 mb-4">
-              <Cloud size={24} fill="currentColor" />
-            </div>
-            <h1 className="text-2xl font-bold text-[var(--tx)] tracking-tight">
-              {isRegisterMode ? 'Create your account' : 'Sign in to Cloudyte'}
-            </h1>
-            <p className="text-sm text-[var(--sub)] mt-1">
-              {isRegisterMode ? 'Set up a workspace for your cloud drives' : 'Access all your connected drives in one place'}
-            </p>
-          </div>
-
-          <form onSubmit={isRegisterMode ? handleRegister : handleLogin} className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[var(--sub)]">Username</label>
-              <input
-                name="username"
-                type="text"
-                placeholder="Enter username"
-                required
-                autoComplete="username"
-                className="w-full h-11 px-4 bg-[var(--bg)] border border-[var(--bd)] focus:border-[var(--primary)] rounded-xl outline-none transition-colors text-sm font-medium text-[var(--tx)] placeholder:text-[var(--sub)]/70"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[var(--sub)]">Password</label>
-              <input
-                name="password"
-                type="password"
-                placeholder="Enter password"
-                required
-                autoComplete={isRegisterMode ? 'new-password' : 'current-password'}
-                className="w-full h-11 px-4 bg-[var(--bg)] border border-[var(--bd)] focus:border-[var(--primary)] rounded-xl outline-none transition-colors text-sm font-medium text-[var(--tx)] placeholder:text-[var(--sub)]/70"
-              />
-            </div>
-            {isRegisterMode && (
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[var(--sub)]">Confirm password</label>
-                <input
-                  name="confirm_password"
-                  type="password"
-                  placeholder="Re-enter password"
-                  required
-                  autoComplete="new-password"
-                  className="w-full h-11 px-4 bg-[var(--bg)] border border-[var(--bd)] focus:border-[var(--primary)] rounded-xl outline-none transition-colors text-sm font-medium text-[var(--tx)] placeholder:text-[var(--sub)]/70"
-                />
-              </div>
-            )}
-
-            {loginError && (
-              <motion.p initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} className="text-rose-600 dark:text-rose-400 text-xs font-medium">
-                {loginError}
-              </motion.p>
-            )}
-
-            <button
-              disabled={isLoggingIn}
-              className="w-full h-11 bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--on-primary)] rounded-xl font-semibold text-sm transition-colors active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50 mt-2"
-            >
-              {isLoggingIn ? (
-                <><RefreshCw size={16} className="animate-spin" /><span>{isRegisterMode ? 'Creating account...' : 'Signing in...'}</span></>
-              ) : (
-                <span>{isRegisterMode ? 'Create account' : 'Sign in'}</span>
-              )}
-            </button>
-          </form>
-
-          <div className="mt-6 pt-5 border-t border-[var(--bd)] flex flex-col items-center gap-2 text-center">
-            {!regSettings ? (
-              <div className="flex items-center gap-2 text-[var(--sub)] text-xs">
-                <RefreshCw size={12} className="animate-spin" />
-                <span>Loading workspace settings...</span>
-              </div>
-            ) : isRegisterMode ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setIsRegisterMode(false);
-                  setLoginError(null);
-                  window.history.pushState(null, '', '/login');
-                }}
-                className="text-xs font-semibold text-[var(--primary)] dark:text-[var(--primary-accent)] hover:underline"
-              >
-                Already have an account? Sign in
-              </button>
-            ) : canRegisterOnWeb ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setIsRegisterMode(true);
-                  setLoginError(null);
-                  window.history.pushState(null, '', '/register');
-                }}
-                className="text-xs font-semibold text-[var(--primary)] dark:text-[var(--primary-accent)] hover:underline"
-              >
-                New here? Create an account
-              </button>
-            ) : (
-              <div className="space-y-1">
-                <p className="text-xs text-[var(--sub)]">
-                  Registration is invite-only on this workspace.
-                </p>
-                {regSettings?.botRegistrationEnabled !== false && !isRegDisabled && (
-                  <p className="text-xs text-[var(--sub)]">
-                    Use <span className="font-mono text-[var(--primary)] dark:text-[var(--primary-accent)]">/register</span> in the Telegram bot.
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+      <AuthView
+        isDarkMode={isDarkMode}
+        onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
+        colorTheme={colorTheme}
+        onToggleColorTheme={() => setColorTheme(prev => (prev === 'noir' ? 'default' : 'noir'))}
+        isRegisterMode={isRegisterMode}
+        onSwitchMode={(register) => {
+          setIsRegisterMode(register);
+          setLoginError(null);
+          window.history.pushState(null, '', register ? '/register' : '/login');
+        }}
+        isLoggingIn={isLoggingIn}
+        loginError={loginError}
+        regSettings={regSettings}
+        onLogin={handleLogin}
+        onRegister={handleRegister}
+      />
     );
   }
 
@@ -3100,192 +3004,244 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Desktop / Tablet Navigation Rail + Extendable Drives Sidebar */}
-      <aside
-        className={`hidden md:flex shrink-0 h-full min-h-0 bg-[var(--rail)] border-r border-[var(--bd)] transition-[width] duration-200 ease-out overflow-hidden z-40 ${
-          isDrivesExpanded ? 'w-[276px]' : 'w-24'
-        }`}
-      >
-        {/* Navigation Rail (96px default, compact 64px when Drives panel is expanded) */}
-        <nav
-          className={`shrink-0 py-4 md:py-5 flex flex-col items-center h-full min-h-0 overflow-y-auto overscroll-contain no-scrollbar select-none transition-[width,gap] duration-200 ease-out ${
-            isDrivesExpanded ? 'w-[64px] gap-2' : 'w-24 gap-2.5'
-          }`}
-        >
-          <div
-            onClick={() => {
+      {/* Desktop / Tablet Smart Adaptive Sidebar (Full Expanded on Desktop; Collapses to Icon Rail when Drives open or on Tablet) */}
+      {(() => {
+        const isRailCompact = isDrivesExpanded || isTabletViewport || isSidebarCollapsed;
+        const asideWidthClass = isDrivesExpanded
+          ? 'w-[276px]'
+          : isRailCompact
+          ? 'w-[84px]'
+          : 'w-[228px]';
+        const navWidthClass = isDrivesExpanded
+          ? 'w-[64px] items-center gap-2 px-1'
+          : isRailCompact
+          ? 'w-[84px] items-center gap-2 px-2'
+          : 'w-[228px] items-stretch gap-1 px-3.5';
+
+        const navItems = [
+          {
+            id: 'files' as const,
+            label: 'Files',
+            title: 'Files',
+            icon: <Folder size={isRailCompact ? (isDrivesExpanded ? 19 : 20) : 18} fill={activeNavTab === 'files' ? 'currentColor' : 'none'} />,
+            onClick: () => {
               setIsSettingsOpen(false);
               setIsJobsDrawerOpen(false);
               setIsAdminPanelOpen(false);
               setIsTempDropOpen(false);
               if (isTrashView) toggleTrashView(false);
               else syncUrl({ page: 'drive' });
-            }}
-            title="Cloudyte"
-            className="flex flex-col items-center gap-1.5 cursor-pointer shrink-0"
-          >
-            <span
-              className={`rounded-2xl bg-[var(--primary)] text-[var(--on-primary)] flex items-center justify-center shadow-lg shadow-black/20 transition-all duration-200 ${
-                isDrivesExpanded ? 'w-10 h-10 rounded-[14px]' : 'w-12 h-12'
-              }`}
-            >
-              <Cloud size={isDrivesExpanded ? 21 : 25} fill="currentColor" />
-            </span>
-            {!isDrivesExpanded && (
-              <span className="text-xs font-black tracking-tight text-[var(--tx)]">Cloudyte</span>
-            )}
-          </div>
-
-          {/* Shared Hidden File & Folder Upload Inputs */}
-          <input ref={fileUploadInputRef} type="file" className="hidden" onChange={handleUpload} multiple disabled={isTrashView} />
-          <input
-            ref={folderUploadInputRef}
-            type="file"
-            className="hidden"
-            onChange={handleUpload}
-            multiple
-            {...({ webkitdirectory: '', directory: '' } as any)}
-            disabled={isTrashView}
-          />
-
-          {/* Primary Rail Items */}
-          <button
-            type="button"
-            title="Files"
-            onClick={() => {
-              setIsSettingsOpen(false);
-              setIsJobsDrawerOpen(false);
-              setIsAdminPanelOpen(false);
-              setIsTempDropOpen(false);
-              if (isTrashView) toggleTrashView(false);
-              else syncUrl({ page: 'drive' });
-            }}
-            className={`shrink-0 flex flex-col items-center justify-center rounded-xl transition-all duration-150 ${
-              isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10.5px]' : 'w-[74px] py-2.5 gap-1.5 text-[12px]'
-            } ${
-              activeNavTab === 'files'
-                ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-bold shadow-xs'
-                : 'text-[var(--sub)] font-semibold hover:bg-[var(--rail-hover-bg)] hover:text-[var(--rail-hover-fg)]'
-            }`}
-          >
-            <Folder size={isDrivesExpanded ? 19 : 21} fill={activeNavTab === 'files' ? 'currentColor' : 'none'} />
-            <span className="leading-none">Files</span>
-          </button>
-
-          <button
-            type="button"
-            title="Trash"
-            onClick={() => {
-              toggleTrashView();
-            }}
-            className={`shrink-0 flex flex-col items-center justify-center rounded-xl transition-all duration-150 ${
-              isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10.5px]' : 'w-[74px] py-2.5 gap-1.5 text-[12px]'
-            } ${
-              activeNavTab === 'trash'
-                ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-bold shadow-xs'
-                : 'text-[var(--sub)] font-semibold hover:bg-[var(--rail-hover-bg)] hover:text-[var(--rail-hover-fg)]'
-            }`}
-          >
-            <Trash2 size={isDrivesExpanded ? 19 : 21} />
-            <span className="leading-none">Trash</span>
-          </button>
-
-          <button
-            type="button"
-            title="Transfers"
-            onClick={() => {
+            },
+          },
+          {
+            id: 'trash' as const,
+            label: 'Trash',
+            title: 'Trash',
+            icon: <Trash2 size={isRailCompact ? (isDrivesExpanded ? 19 : 20) : 18} />,
+            onClick: () => toggleTrashView(),
+          },
+          {
+            id: 'transfers' as const,
+            label: 'Transfers',
+            title: 'Transfers',
+            icon: <ArrowLeftRight size={isRailCompact ? (isDrivesExpanded ? 19 : 20) : 18} />,
+            badge: runningJobsCount > 0 ? runningJobsCount : undefined,
+            onClick: () => {
               setIsSettingsOpen(false);
               setIsAdminPanelOpen(false);
               setIsTempDropOpen(false);
               setIsJobsDrawerOpen(true);
               syncUrl({ page: 'jobs' });
-            }}
-            className={`shrink-0 flex flex-col items-center justify-center rounded-xl transition-all duration-150 relative ${
-              isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10.5px]' : 'w-[74px] py-2.5 gap-1.5 text-[12px]'
-            } ${
-              activeNavTab === 'transfers'
-                ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-bold shadow-xs'
-                : 'text-[var(--sub)] font-semibold hover:bg-[var(--rail-hover-bg)] hover:text-[var(--rail-hover-fg)]'
-            }`}
-          >
-            <ArrowLeftRight size={isDrivesExpanded ? 19 : 21} />
-            <span className="leading-none">Transfers</span>
-          </button>
-
-          <button
-            type="button"
-            title="Temp Spaces"
-            onClick={() => {
+            },
+          },
+          {
+            id: 'temp' as const,
+            label: isRailCompact ? 'Temp' : 'Temp Spaces',
+            title: 'Temp Spaces',
+            icon: <Inbox size={isRailCompact ? (isDrivesExpanded ? 19 : 20) : 18} />,
+            onClick: () => {
               setIsSettingsOpen(false);
               setIsAdminPanelOpen(false);
               setIsJobsDrawerOpen(false);
               setIsDrivesExpanded(false);
               setIsTempDropOpen(true);
               syncUrl({ page: 'temp', tempRoomCode });
-            }}
-            className={`shrink-0 flex flex-col items-center justify-center rounded-xl transition-all duration-150 ${
-              isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10.5px]' : 'w-[74px] py-2.5 gap-1.5 text-[12px]'
-            } ${
-              activeNavTab === 'temp'
-                ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-bold shadow-xs'
-                : 'text-[var(--sub)] font-semibold hover:bg-[var(--rail-hover-bg)] hover:text-[var(--rail-hover-fg)]'
-            }`}
-          >
-            <Inbox size={isDrivesExpanded ? 19 : 21} />
-            <span className="leading-none">Temp</span>
-          </button>
+            },
+          },
+          {
+            id: 'drives' as const,
+            label: 'Drives',
+            title: 'Drives',
+            icon: <Cloud size={isRailCompact ? (isDrivesExpanded ? 19 : 20) : 18} fill={activeNavTab === 'drives' ? 'currentColor' : 'none'} />,
+            badge: accounts.length > 0 ? accounts.length : undefined,
+            expanded: isDrivesExpanded,
+            onClick: () => setIsDrivesExpanded(prev => !prev),
+          },
+        ];
 
-          <button
-            type="button"
-            title="Drives"
-            onClick={() => setIsDrivesExpanded(prev => !prev)}
-            aria-expanded={isDrivesExpanded}
-            className={`shrink-0 flex flex-col items-center justify-center rounded-xl transition-all duration-150 ${
-              isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10.5px]' : 'w-[74px] py-2.5 gap-1.5 text-[12px]'
-            } ${
-              activeNavTab === 'drives'
-                ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-bold shadow-xs'
-                : 'text-[var(--sub)] font-semibold hover:bg-[var(--rail-hover-bg)] hover:text-[var(--rail-hover-fg)]'
-            }`}
+        return (
+          <aside
+            className={`hidden md:flex shrink-0 h-full min-h-0 bg-[var(--rail)] border-r border-[var(--bd)] transition-[width] duration-200 ease-out overflow-hidden z-40 ${asideWidthClass}`}
           >
-            <Cloud size={isDrivesExpanded ? 19 : 21} fill={activeNavTab === 'drives' ? 'currentColor' : 'none'} />
-            <span className="leading-none">Drives</span>
-          </button>
-
-          {/* Bottom Rail Items */}
-          <div className="mt-auto pt-2 shrink-0 flex flex-col items-center gap-2 w-full">
-            <button
-              type="button"
-              title="Settings"
-              onClick={() => {
-                setIsJobsDrawerOpen(false);
-                setIsAdminPanelOpen(false);
-                setIsTempDropOpen(false);
-                setSettingsTab('general');
-                setIsSettingsOpen(true);
-                syncUrl({ page: 'settings', settingsTab: 'general' });
-              }}
-              className={`shrink-0 flex flex-col items-center justify-center rounded-xl transition-all duration-150 ${
-                isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10.5px]' : 'w-[74px] py-2.5 gap-1.5 text-[12px]'
-              } ${
-                activeNavTab === 'settings' || activeNavTab === 'admin'
-                  ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-bold shadow-xs'
-                  : 'text-[var(--sub)] font-semibold hover:bg-[var(--rail-hover-bg)] hover:text-[var(--rail-hover-fg)]'
-              }`}
+            <nav
+              className={`shrink-0 py-4 md:py-5 flex flex-col h-full min-h-0 overflow-y-auto overscroll-contain no-scrollbar select-none transition-[width] duration-200 ease-out ${navWidthClass}`}
             >
-              <Settings size={isDrivesExpanded ? 19 : 21} />
-              <span className="leading-none">Settings</span>
-            </button>
-          </div>
-        </nav>
+              {/* Brand Mark */}
+              <div
+                onClick={() => {
+                  setIsSettingsOpen(false);
+                  setIsJobsDrawerOpen(false);
+                  setIsAdminPanelOpen(false);
+                  setIsTempDropOpen(false);
+                  if (isTrashView) toggleTrashView(false);
+                  else syncUrl({ page: 'drive' });
+                }}
+                title="Cloudyte"
+                className={`cursor-pointer shrink-0 transition-all ${
+                  isRailCompact
+                    ? 'flex flex-col items-center gap-1 mb-2'
+                    : 'flex items-center gap-2.5 px-2 pb-4 mb-2 border-b border-[var(--bd)]/75'
+                }`}
+              >
+                <span
+                  className={`rounded-2xl bg-[var(--primary)] text-[var(--on-primary)] flex items-center justify-center shadow-md shadow-black/15 transition-all duration-200 shrink-0 ${
+                    isDrivesExpanded ? 'w-10 h-10 rounded-[14px]' : isRailCompact ? 'w-11 h-11' : 'w-9 h-9 rounded-xl'
+                  }`}
+                >
+                  <Cloud size={isDrivesExpanded ? 20 : isRailCompact ? 22 : 19} fill="currentColor" />
+                </span>
+                {!isDrivesExpanded && (
+                  <div className={isRailCompact ? 'text-center' : 'min-w-0'}>
+                    <span
+                      className={`block font-bold tracking-tight text-[var(--tx)] leading-none ${
+                        isRailCompact ? 'text-[11px] mt-0.5' : 'text-[16px]'
+                      }`}
+                    >
+                      Cloudyte
+                    </span>
+                    {!isRailCompact && (
+                      <span className="block text-[10.5px] font-medium text-[var(--sub)] mt-0.5 truncate">
+                        Cloud Workspace
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
 
-        {/* Extended Width Panel: Connected Drives */}
-        {isDrivesExpanded && (
-          <div className="w-[212px] shrink-0 border-l border-[var(--bd)] bg-[var(--rail)] h-full min-h-0 overflow-hidden">
-            {renderDrivesPanelContent(false)}
-          </div>
-        )}
-      </aside>
+              {/* Shared Hidden File & Folder Upload Inputs */}
+              <input ref={fileUploadInputRef} type="file" className="hidden" onChange={handleUpload} multiple disabled={isTrashView} />
+              <input
+                ref={folderUploadInputRef}
+                type="file"
+                className="hidden"
+                onChange={handleUpload}
+                multiple
+                {...({ webkitdirectory: '', directory: '' } as any)}
+                disabled={isTrashView}
+              />
+
+              {/* Primary Navigation Items */}
+              <div className={isRailCompact ? 'flex flex-col items-center gap-1.5 w-full' : 'flex flex-col gap-1 w-full'}>
+                {navItems.map((item) => {
+                  const isActive = activeNavTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      title={item.title}
+                      aria-expanded={item.expanded}
+                      onClick={item.onClick}
+                      className={`shrink-0 transition-all duration-150 relative ${
+                        isRailCompact
+                          ? `flex flex-col items-center justify-center rounded-xl ${
+                              isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10px]' : 'w-[68px] py-2.5 gap-1 text-[11px]'
+                            }`
+                          : 'w-full h-11 px-3.5 rounded-xl flex items-center gap-3 text-[13.5px] text-left'
+                      } ${
+                        isActive
+                          ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-semibold shadow-xs'
+                          : 'text-[var(--sub)] font-medium hover:bg-[var(--hover)] hover:text-[var(--tx)]'
+                      }`}
+                    >
+                      <span className="shrink-0 flex items-center justify-center">{item.icon}</span>
+                      <span className={isRailCompact ? 'leading-none' : 'truncate flex-1'}>{item.label}</span>
+                      {!isRailCompact && item.badge !== undefined && (
+                        <span
+                          className={`text-[11px] font-mono font-semibold tabular-nums shrink-0 ${
+                            isActive ? 'text-[var(--rail-hover-fg)]/90' : 'text-[var(--sub)]'
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Bottom Navigation & Sidebar Collapse Toggle */}
+              <div
+                className={`mt-auto pt-3 shrink-0 flex flex-col w-full ${
+                  isRailCompact ? 'items-center gap-1.5' : 'gap-1 border-t border-[var(--bd)]/75'
+                }`}
+              >
+                <button
+                  type="button"
+                  title="Settings"
+                  onClick={() => {
+                    setIsJobsDrawerOpen(false);
+                    setIsAdminPanelOpen(false);
+                    setIsTempDropOpen(false);
+                    setSettingsTab('general');
+                    setIsSettingsOpen(true);
+                    syncUrl({ page: 'settings', settingsTab: 'general' });
+                  }}
+                  className={`shrink-0 transition-all duration-150 ${
+                    isRailCompact
+                      ? `flex flex-col items-center justify-center rounded-xl ${
+                          isDrivesExpanded ? 'w-[54px] py-2 gap-1 text-[10px]' : 'w-[68px] py-2.5 gap-1 text-[11px]'
+                        }`
+                      : 'w-full h-11 px-3.5 rounded-xl flex items-center gap-3 text-[13.5px] text-left'
+                  } ${
+                    activeNavTab === 'settings' || activeNavTab === 'admin'
+                      ? 'bg-[var(--rail-hover-bg)] text-[var(--rail-hover-fg)] font-semibold shadow-xs'
+                      : 'text-[var(--sub)] font-medium hover:bg-[var(--hover)] hover:text-[var(--tx)]'
+                  }`}
+                >
+                  <Settings size={isRailCompact ? (isDrivesExpanded ? 19 : 20) : 18} />
+                  <span className={isRailCompact ? 'leading-none' : 'truncate'}>Settings</span>
+                </button>
+
+                {/* Desktop Collapse / Expand Toggle (hidden on tablet since tablet auto-collapses) */}
+                {!isTabletViewport && !isDrivesExpanded && (
+                  <button
+                    type="button"
+                    title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                    onClick={() => setIsSidebarCollapsed(prev => !prev)}
+                    className={`hidden xl:flex shrink-0 transition-all duration-150 text-[var(--sub)] hover:bg-[var(--hover)] hover:text-[var(--tx)] font-medium ${
+                      isRailCompact
+                        ? 'flex-col items-center justify-center rounded-xl w-[68px] py-2 gap-1 text-[10.5px]'
+                        : 'w-full h-10 px-3.5 rounded-xl items-center gap-3 text-[13px] text-left'
+                    }`}
+                  >
+                    {isSidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+                    <span className={isRailCompact ? 'leading-none' : 'truncate'}>
+                      {isSidebarCollapsed ? 'Expand' : 'Collapse'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </nav>
+
+            {/* Extended Width Panel: Connected Drives */}
+            {isDrivesExpanded && (
+              <div className="w-[212px] shrink-0 border-l border-[var(--bd)] bg-[var(--rail)] h-full min-h-0 overflow-hidden">
+                {renderDrivesPanelContent(false)}
+              </div>
+            )}
+          </aside>
+        );
+      })()}
 
       {/* Main Content */}
       <main
@@ -3980,57 +3936,63 @@ export default function App() {
               )}
             </div>
           ) : isSettingsOpen ? (
-            <div className="max-w-4xl mx-auto space-y-6">
+            <div className="max-w-6xl mx-auto space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
                     onClick={() => { setIsSettingsOpen(false); syncUrl({ page: 'drive' }); }}
-                    className="w-10 h-10 rounded-[20px] bg-[var(--sf)] border border-[var(--bd)] text-[var(--sub)] hover:text-[var(--tx)] flex items-center justify-center transition-colors shrink-0"
+                    className="w-10 h-10 rounded-xl bg-[var(--sf)] border border-[var(--bd)] text-[var(--sub)] hover:text-[var(--tx)] flex items-center justify-center transition-colors shrink-0"
                     title="Back to Drive"
                     aria-label="Back to Drive"
                   >
                     <ArrowLeft size={18} />
                   </button>
-                  <div className="w-11 h-11 rounded-2xl bg-[var(--pi)] text-[var(--pit)] flex items-center justify-center shrink-0">
-                    <Settings size={20} />
-                  </div>
                   <div>
-                    <h1 className="text-xl sm:text-2xl font-bold text-[var(--tx)] tracking-tight">Settings</h1>
-                    <p className="text-xs sm:text-sm text-[var(--sub)]">Manage preferences, active sessions, access tokens, and shared links</p>
+                    <h1 className="text-xl sm:text-2xl font-semibold text-[var(--tx)] tracking-tight">Settings</h1>
+                    <p className="text-xs sm:text-sm text-[var(--sub)]">Manage preferences, connected drives, active sessions, API tokens, and shared links</p>
                   </div>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1 p-1 bg-[var(--sf)] border border-[var(--bd)] rounded-2xl overflow-x-auto no-scrollbar w-fit max-w-full">
-                {[
-                  { id: 'general', label: 'General' },
-                  { id: 'accounts', label: `Accounts (${accounts.length})` },
-                  { id: 'sessions', label: 'Active Sessions' },
-                  { id: 'tokens', label: 'AI & API Access' },
-                  { id: 'shares', label: 'Shared Links' },
-                ].map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => {
-                      const nextTab = tab.id as SettingsTab;
-                      setSettingsTab(nextTab);
-                      syncUrl({ page: 'settings', settingsTab: nextTab });
-                    }}
-                    className={`px-4 py-2 text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 ${
-                      settingsTab === tab.id
-                        ? 'bg-[var(--pi)] text-[var(--pit)]'
-                        : 'text-[var(--sub)] hover:text-[var(--tx)]'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
+              <div className="flex flex-col lg:flex-row gap-6 items-start">
+                {/* Left Settings Category Navigation (Horizontal scroll on mobile/tablet, clean vertical rail on desktop) */}
+                <aside className="w-full lg:w-60 shrink-0 lg:sticky lg:top-4">
+                  <div className="flex lg:flex-col gap-1 p-1.5 bg-[var(--sf)] border border-[var(--bd)] rounded-2xl overflow-x-auto no-scrollbar">
+                    {[
+                      { id: 'general', label: 'General', icon: <Sliders size={16} /> },
+                      { id: 'accounts', label: `Connected Drives`, count: accounts.length, icon: <HardDrive size={16} /> },
+                      { id: 'sessions', label: 'Active Sessions', icon: <MonitorSmartphone size={16} /> },
+                      { id: 'tokens', label: 'AI & API Access', icon: <KeyRound size={16} /> },
+                      { id: 'shares', label: 'Shared Links', icon: <Link2 size={16} /> },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          const nextTab = tab.id as SettingsTab;
+                          setSettingsTab(nextTab);
+                          syncUrl({ page: 'settings', settingsTab: nextTab });
+                        }}
+                        className={`px-3.5 py-2.5 text-[13px] font-medium rounded-xl transition-colors whitespace-nowrap shrink-0 flex items-center gap-2.5 lg:w-full text-left ${
+                          settingsTab === tab.id
+                            ? 'bg-[var(--pi)] text-[var(--pit)] font-semibold'
+                            : 'text-[var(--sub)] hover:text-[var(--tx)] hover:bg-[var(--hover)]/65'
+                        }`}
+                      >
+                        <span className="shrink-0">{tab.icon}</span>
+                        <span className="flex-1">{tab.label}</span>
+                        {tab.count !== undefined && (
+                          <span className="text-[11px] font-mono tabular-nums opacity-75">{tab.count}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </aside>
 
-              <div className="space-y-6">
-                {settingsTab === 'accounts' ? (
+                {/* Right Settings Content Area */}
+                <div className="flex-1 min-w-0 w-full space-y-6">
+                  {settingsTab === 'accounts' ? (
                   <div className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-3 px-1">
                       <div>
@@ -4504,6 +4466,7 @@ export default function App() {
                     </div>
                   </div>
                 )}
+                </div>
               </div>
             </div>
           ) : isJobsDrawerOpen ? (
@@ -5222,6 +5185,17 @@ export default function App() {
                 </div>
               )}
 
+              {isTrashView && (
+                <div className="rounded-2xl px-4 py-3 bg-[var(--sf)] border border-[var(--bd)] text-[var(--sub)] flex items-center gap-3">
+                  <span className="w-8 h-8 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
+                    <Info size={16} />
+                  </span>
+                  <p className="text-xs sm:text-[13px] leading-relaxed">
+                    Items in Trash may be permanently deleted after 30 days depending on your cloud provider. Restore files before emptying Trash.
+                  </p>
+                </div>
+              )}
+
               {/* File list / grid */}
               <div className="relative">
                 {loading && displayedFiles.length > 0 && (
@@ -5252,7 +5226,7 @@ export default function App() {
                       ))}
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
                       {[...Array(12)].map((_, i) => (
                         <div key={i} className="rounded-[20px] bg-[var(--sf)] border border-[var(--bd)]/45 overflow-hidden animate-pulse">
                           <div className="w-full h-[116px] sm:h-[130px] bg-[var(--hover)]/65" />
@@ -5620,8 +5594,8 @@ export default function App() {
                     </div>
                   </>
                 ) : (
-                  /* Android Cloudyte Grid View (FolderGridItem & FileGridItem — 20dp cards, full-bleed top preview, left-aligned footer) */
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+                  /* Cloudyte Grid View (20dp cards, full-bleed top preview, left-aligned footer) */
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
                     {displayedFiles.map(file => {
                       const isChecked = selectedFileIds.has(file.id);
                       const isFocused = focusedFileId === file.id || selectedFile?.id === file.id;
@@ -5931,12 +5905,12 @@ export default function App() {
           })}
         </nav>
 
-        {/* File Details Panel */}
+        {/* Mobile / Tablet Slide-over File Details Panel (Desktop xl+ uses docked RightUtilityPanel) */}
         <AnimatePresence>
           {selectedFile && (
             <>
-              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => openFileInspector(null)} className="fixed inset-0 bg-slate-950/35 z-50 lg:bg-transparent" />
-              <motion.div initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ type: 'spring', damping: 30, stiffness: 400 }} className="fixed top-0 right-0 h-full w-full max-w-sm bg-[var(--sf)] text-[var(--tx)] shadow-2xl z-[60] border-l border-[var(--bd)] flex flex-col">
+              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => openFileInspector(null)} className="xl:hidden fixed inset-0 bg-slate-950/35 z-50 lg:bg-transparent" />
+              <motion.div initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ type: 'spring', damping: 30, stiffness: 400 }} className="xl:hidden fixed top-0 right-0 h-full w-full max-w-sm bg-[var(--sf)] text-[var(--tx)] shadow-2xl z-[60] border-l border-[var(--bd)] flex flex-col">
                 <div className="px-6 py-4 flex items-center justify-between border-b border-[var(--bd)]">
                   <h3 className="font-semibold text-[var(--tx)] text-sm">File details</h3>
                   <button type="button" onClick={() => openFileInspector(null)} className="p-1.5 hover:bg-[var(--hover)] rounded-xl text-[var(--sub)] hover:text-[var(--tx)] transition-colors"><X size={17} /></button>
@@ -6103,10 +6077,11 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setIsUploadQueueMinimized(prev => !prev)}
-                      className="w-7 h-7 rounded-lg text-[var(--sub)] hover:text-[var(--tx)] hover:bg-[var(--bg)] flex items-center justify-center"
-                      title={isUploadQueueMinimized ? 'Expand queue' : 'Minimize queue'}
+                      className="h-7 px-2 rounded-lg text-[11px] font-semibold text-[var(--sub)] hover:text-[var(--tx)] hover:bg-[var(--bg)] flex items-center gap-1 transition-colors"
+                      title={isUploadQueueMinimized ? 'Show queue' : 'Hide queue'}
                     >
-                      {isUploadQueueMinimized ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                      <span>{isUploadQueueMinimized ? 'Show' : 'Hide'}</span>
+                      {isUploadQueueMinimized ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
                     {!isWorking && (
                       <button
@@ -6149,44 +6124,58 @@ export default function App() {
 
                 {/* Queue List */}
                 {!isUploadQueueMinimized && (
-                  <div className="max-h-56 overflow-y-auto p-2.5 space-y-1.5 no-scrollbar">
-                    {uploadQueue.map((item) => (
-                      <div key={item.id} className="px-2.5 py-2 rounded-xl bg-[var(--bg)]/50 border border-[var(--bd)]/70 flex items-center gap-2.5">
-                        <span className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-[11px] font-extrabold ${
-                          item.status === 'completed'
-                            ? 'bg-emerald-500/15 text-emerald-500'
-                            : item.status === 'failed'
-                            ? 'bg-rose-500/15 text-rose-500'
-                            : item.status === 'paused'
-                            ? 'bg-amber-500/15 text-amber-500'
-                            : 'bg-[var(--pi)] text-[var(--pit)]'
-                        }`}>
-                          {item.status === 'completed' ? <Check size={13} strokeWidth={2.75} /> : item.status === 'failed' ? <AlertTriangle size={13} /> : <Upload size={12} />}
-                        </span>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs font-bold text-[var(--tx)] truncate">{item.name}</p>
-                          <p className={`text-[10.5px] truncate mt-0.5 tabular-nums ${item.status === 'failed' ? 'text-rose-500 font-semibold' : 'text-[var(--sub)]'}`}>
-                            {item.status === 'failed'
-                              ? item.error || 'Upload interrupted'
-                              : `${formatUploadBytes(item.size)} · ${item.status}`}
-                          </p>
+                  <>
+                    <div className="max-h-56 overflow-y-auto p-2.5 space-y-1.5 no-scrollbar">
+                      {uploadQueue.map((item) => (
+                        <div key={item.id} className="px-2.5 py-2 rounded-xl bg-[var(--bg)]/50 border border-[var(--bd)]/70 flex items-center gap-2.5">
+                          <span className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-[11px] font-extrabold ${
+                            item.status === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-500'
+                              : item.status === 'failed'
+                              ? 'bg-rose-500/15 text-rose-500'
+                              : item.status === 'paused'
+                              ? 'bg-amber-500/15 text-amber-500'
+                              : 'bg-[var(--pi)] text-[var(--pit)]'
+                          }`}>
+                            {item.status === 'completed' ? <Check size={13} strokeWidth={2.75} /> : item.status === 'failed' ? <AlertTriangle size={13} /> : <Upload size={12} />}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-semibold text-[var(--tx)] truncate">{item.name}</p>
+                            <p className={`text-[10.5px] truncate mt-0.5 tabular-nums ${item.status === 'failed' ? 'text-rose-500 font-semibold' : 'text-[var(--sub)]'}`}>
+                              {item.status === 'failed'
+                                ? item.error || 'Upload interrupted'
+                                : `${formatUploadBytes(item.size)} · ${item.status}`}
+                            </p>
+                          </div>
+                          <span className="text-[11px] font-mono font-semibold text-[var(--sub)] tabular-nums shrink-0">
+                            {item.percent}%
+                          </span>
                         </div>
-                        <span className="text-[11px] font-mono font-bold text-[var(--sub)] tabular-nums shrink-0">
-                          {item.percent}%
-                        </span>
+                      ))}
+                      {failedItems.length > 0 && !isWorking && (
+                        <button
+                          type="button"
+                          onClick={retryFailedUploads}
+                          className="w-full h-9 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors mt-1"
+                        >
+                          <RefreshCw size={13} />
+                          <span>Retry {failedItems.length} failed {failedItems.length === 1 ? 'file' : 'files'}</span>
+                        </button>
+                      )}
+                    </div>
+                    {!isTrashView && accounts.length > 0 && (
+                      <div className="px-3 py-2.5 border-t border-[var(--bd)] bg-[var(--bg)]/40 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => fileUploadInputRef.current?.click()}
+                          className="flex-1 h-8 px-3 rounded-xl bg-[var(--sf)] border border-[var(--bd)] hover:border-[var(--primary)]/50 text-xs font-semibold text-[var(--tx)] flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Plus size={14} />
+                          <span>Add more files</span>
+                        </button>
                       </div>
-                    ))}
-                    {failedItems.length > 0 && !isWorking && (
-                      <button
-                        type="button"
-                        onClick={retryFailedUploads}
-                        className="w-full h-9 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors mt-1"
-                      >
-                        <RefreshCw size={13} />
-                        <span>Retry {failedItems.length} failed {failedItems.length === 1 ? 'file' : 'files'}</span>
-                      </button>
                     )}
-                  </div>
+                  </>
                 )}
               </motion.div>
             );
@@ -7314,6 +7303,41 @@ export default function App() {
           }}
         />
       </main>
+
+      {/* Desktop Smart Right Utility Panel (Storage Ring, Breakdown, File Inspector, Trash Summary) */}
+      {!isSettingsOpen && !isJobsDrawerOpen && !isAdminPanelOpen && !isTempDropOpen && accounts.length > 0 && (
+        <RightUtilityPanel
+          selectedAccount={selectedAccount}
+          accounts={accounts}
+          files={files}
+          selectedFile={selectedFile}
+          isTrashView={isTrashView}
+          showThumbnails={userSettings?.showThumbnails !== false}
+          pathLabel={
+            (selectedAccount?.name || (isTgDrive ? 'TG Drive' : selectedAccount?.email || 'Drive')) +
+            (path.length > 1 ? ` › ${path.slice(1).map((p) => p.name).join(' › ')}` : ' › Files')
+          }
+          renderProviderBadge={renderProviderBadge}
+          sanitizeSafeWebUrl={sanitizeSafeWebUrl}
+          onSelectAccount={(accId) => selectAccount(accId, false)}
+          onOpenDrivesPanel={() => setIsDrivesExpanded(true)}
+          onCloseFileInspector={() => openFileInspector(null)}
+          onUploadFiles={() => fileUploadInputRef.current?.click()}
+          onUploadFolder={() => folderUploadInputRef.current?.click()}
+          onCreateFolder={handleCreateFolder}
+          onUploadFromUrl={() => setIsUrlUploadModalOpen(true)}
+          onDownload={handleDownload}
+          onRename={handleRename}
+          onShare={handleShare}
+          onPreview={openPreview}
+          onUnzip={handleUnzip}
+          onDeleteFile={handleDeleteFile}
+          onRestoreFile={handleRestoreFile}
+          onPermanentDeleteFile={handlePermanentDeleteFile}
+          onEmptyTrash={handleEmptyTrash}
+          onExitTrash={() => toggleTrashView(false)}
+        />
+      )}
     </div>
   );
 }
